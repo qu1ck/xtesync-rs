@@ -13,6 +13,18 @@ use xtesync::config::Config;
 use xtesync::device::DeviceStatus;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 
+/// A feed of books answers with cover fetches (`Ev::Cover` / `Ev::NoCover`) that the
+/// command-driven assertions below do not care about; skip them.
+async fn recv_non_cover(rx: &mut mpsc::Receiver<Ev>) -> Ev {
+    loop {
+        match rx.recv().await {
+            Some(Ev::Cover { .. } | Ev::NoCover { .. }) => continue,
+            Some(ev) => return ev,
+            None => panic!("event channel closed"),
+        }
+    }
+}
+
 /// `$XTESYNC_CONFIG` is process-global; the two tests that use the config file take this lock
 /// so they never set it against each other.
 static CFG_ENV: std::sync::LazyLock<tokio::sync::Mutex<()>> =
@@ -78,7 +90,7 @@ async fn refresh_device_reports_status_from_manual_host() {
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
     tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
-    match rx_ev.recv().await.expect("event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => {
             assert_eq!(s.device, "X4", "status came from the mock device");
             assert_eq!(s.version, "2.0.0");
@@ -110,11 +122,11 @@ async fn status_success_queues_a_folder_listing() {
         .send(Cmd::DeviceList("/Books".to_string()))
         .await
         .expect("send");
-    match rx_ev.recv().await.expect("status event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => assert_eq!(s.device, "X4"),
         other => panic!("expected DeviceStatus, got {other:?}"),
     }
-    match rx_ev.recv().await.expect("files event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceFiles { path, files } => {
             assert_eq!(path, "/Books");
             assert_eq!(files.len(), 1);
@@ -141,19 +153,19 @@ async fn upload_requires_the_book_to_be_downloaded_first() {
         })
         .await
         .expect("send");
-    match rx_ev.recv().await.expect("feed event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Feed { books, .. } => assert_eq!(books.len(), 4, "mock catalog has four books"),
         other => panic!("expected Feed, got {other:?}"),
     }
     tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
-    match rx_ev.recv().await.expect("status event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => assert_eq!(s.device, "X4"),
         other => panic!("expected DeviceStatus, got {other:?}"),
     }
 
     app.selected_books = vec![0];
     app.send(Cmd::UploadBooks(vec![0]));
-    match rx_ev.recv().await.expect("event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Error(msg) => assert!(msg.contains("not downloaded yet"), "{msg}"),
         other => panic!("expected an error, got {other:?}"),
     }
@@ -176,7 +188,7 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         })
         .await
         .expect("send");
-    match rx_ev.recv().await.expect("feed event") {
+    match recv_non_cover(&mut rx_ev).await {
         ev @ Ev::Feed { .. } => {
             app.apply_event(ev);
             app.selected_books = vec![0];
@@ -184,12 +196,12 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         other => panic!("expected Feed, got {other:?}"),
     }
     tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
-    match rx_ev.recv().await.expect("status event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => assert_eq!(s.device, "X4"),
         other => panic!("expected DeviceStatus, got {other:?}"),
     }
     tx_cmd.send(Cmd::DownloadBook(0)).await.expect("send");
-    match rx_ev.recv().await.expect("download event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Info(msg) => assert!(msg.contains("Dune"), "{msg}"),
         other => panic!("expected Info, got {other:?}"),
     }
@@ -199,7 +211,7 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
     );
 
     app.send(Cmd::UploadBooks(vec![0]));
-    match rx_ev.recv().await.expect("upload event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Info(msg) => assert!(
             msg.contains("uploaded 1 books") && msg.contains("Dune.epub"),
             "{msg}"
@@ -232,7 +244,7 @@ async fn applying_settings_saves_the_config_and_reloads_the_catalog() {
         .send(Cmd::ApplyConfig(new_cfg.clone()))
         .await
         .expect("send");
-    match rx_ev.recv().await.expect("save event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Info(msg) => assert!(msg.contains("settings saved"), "{msg}"),
         other => panic!("expected Info, got {other:?}"),
     }
@@ -244,7 +256,7 @@ async fn applying_settings_saves_the_config_and_reloads_the_catalog() {
 
     // The OPDS client was rebuilt from the saved config; the catalog still loads.
     tx_cmd.send(Cmd::LoadRoot).await.expect("send");
-    match rx_ev.recv().await.expect("root event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Root { shelves, .. } => assert_eq!(shelves.len(), 3, "catalog reloaded"),
         other => panic!("expected Root, got {other:?}"),
     }
@@ -253,7 +265,7 @@ async fn applying_settings_saves_the_config_and_reloads_the_catalog() {
     let mut bad = new_cfg.clone();
     bad.opds.base_url = "not-a-url".to_string();
     tx_cmd.send(Cmd::ApplyConfig(bad)).await.expect("send");
-    match rx_ev.recv().await.expect("reject event") {
+    match recv_non_cover(&mut rx_ev).await {
         Ev::Error(msg) => assert!(
             msg.contains("settings:") && msg.contains("not-a-url"),
             "{msg}"

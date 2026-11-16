@@ -107,6 +107,16 @@ impl Entry {
     pub fn open_url(&self) -> Option<String> {
         self.container_link().map(|l| l.href.clone())
     }
+
+    /// The cover to thumbnail for the book row: Calibre serves the same file under both
+    /// `image` and `image/thumbnail`, so the thumbnail rel is preferred.
+    pub fn cover_url(&self) -> Option<String> {
+        self.links
+            .iter()
+            .find(|l| l.rel.ends_with("/image/thumbnail"))
+            .or_else(|| self.links.iter().find(|l| l.rel.ends_with("/image")))
+            .map(|l| l.href.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

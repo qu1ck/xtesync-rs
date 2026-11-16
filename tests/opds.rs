@@ -184,3 +184,53 @@ async fn feed_paging_is_parsed_and_followed() {
     );
     assert_eq!(page2.page_link("next"), None, "last page has no next");
 }
+
+#[tokio::test]
+async fn cover_link_resolves_to_a_scaled_thumbnail() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let books_url = Url::parse(&format!("{}/catalog?page=1&size=50", client_cfg.base_url))
+        .expect("catalog url");
+    let books = client.feed(&books_url).await.expect("catalog feed");
+    let dune = books
+        .entries
+        .iter()
+        .find(|e| e.title == "Dune")
+        .expect("Dune entry");
+    let cover = dune.cover_url().expect("Dune advertises a cover link");
+    assert!(
+        cover.contains("/1/cover"),
+        "the thumbnail link points at book 1"
+    );
+    let url = Url::parse(&cover).expect("cover url");
+    let bytes = client.bytes(&url).await.expect("cover bytes");
+    assert!(bytes.starts_with(&[0xFF, 0xD8]), "the cover is JPEG");
+    let image = xtesync::covers::thumbnail(&bytes).expect("thumbnail");
+    assert_eq!(
+        image.size,
+        [214, 300],
+        "the 250x350 cover scales into the 300px slot"
+    );
+}
+
+#[tokio::test]
+async fn book_without_a_cover_advertises_no_link() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let books_url = Url::parse(&format!("{}/catalog?page=1&size=50", client_cfg.base_url))
+        .expect("catalog url");
+    let books = client.feed(&books_url).await.expect("catalog feed");
+    let hobbit = books
+        .entries
+        .iter()
+        .find(|e| e.title == "The Hobbit")
+        .expect("The Hobbit entry");
+    assert!(
+        hobbit.cover_url().is_none(),
+        "no thumbnail link in the feed"
+    );
+    assert!(
+        hobbit.acquisition().is_some(),
+        "the book is still downloadable"
+    );
+}

@@ -716,3 +716,126 @@ fn escaped_markup_paints_words_not_tags() {
         "no markup survives as painted text:\n{text}"
     );
 }
+
+/// A book row with a cover: checkbox centered against the cover, enlarged title,
+/// the download button under the cover, the whole description laid out.
+#[test]
+fn cover_row_places_box_centered_title_bigger_and_button_below() {
+    use egui::epaint::Shape;
+
+    let mut app = app();
+    let mut entry = book_html(
+        "Dune",
+        "Frank Herbert",
+        "<p>A desert planet with <b>dunes</b> and <i>spice</i>.</p>",
+    );
+    entry.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/1.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    let url = entry.cover_url().expect("cover link");
+    let image =
+        xtesync::covers::thumbnail(&xtesync::mock::cover_bytes(250, 350, 1)).expect("cover");
+    app.covers.insert(&url, image);
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![entry],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+
+    let ctx = egui::Context::default();
+    let mut cover = None;
+    let mut checkbox = None;
+    let mut texts: Vec<(egui::Rect, String, f32)> = Vec::new();
+    for i in 0..2 {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 720.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        cover = None;
+        checkbox = None;
+        texts.clear();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Rect(r) => {
+                    if r.rect.size() == egui::Vec2::new(214.0, 300.0) {
+                        cover = Some(r.rect);
+                    }
+                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) {
+                        checkbox = Some(r.rect);
+                    }
+                }
+                Shape::Text(t) => {
+                    texts.push((
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                        t.galley.text().to_string(),
+                        t.galley.job.sections[0].format.font_id.size,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cover = cover.expect("the cover paints in the 214x300 slot");
+    let checkbox = checkbox.expect("the row tick box paints");
+    // The box sits left of the cover, vertically centered against it.
+    assert!(
+        checkbox.max.x <= cover.min.x,
+        "the box is in the left section"
+    );
+    let box_center = checkbox.center().y;
+    assert!(
+        box_center > cover.min.y && box_center < cover.max.y,
+        "the box center y={box_center} must sit inside the cover band {}..{}",
+        cover.min.y,
+        cover.max.y
+    );
+    // The download button is under the cover, inside its column.
+    let download = texts
+        .iter()
+        .find(|(_, t, _)| t == "Download")
+        .expect("Download button label");
+    assert!(
+        download.0.min.y >= cover.max.y,
+        "the button y={:?} must be below the cover bottom {:?}",
+        download.0.min.y,
+        cover.max.y
+    );
+    assert!(
+        download.0.center().x > cover.min.x && download.0.center().x < cover.max.x,
+        "the button is under the cover column"
+    );
+    // The title renders bigger than body text.
+    let title = texts
+        .iter()
+        .find(|(_, t, _)| t.starts_with("Dune - Frank Herbert"))
+        .expect("title row");
+    assert!(
+        title.2 > 14.0,
+        "the title font is enlarged, got {}",
+        title.2
+    );
+    // Every word of the description is laid out, not truncated.
+    let all: String = texts
+        .iter()
+        .map(|(_, t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(all.contains("spice"), "the last word is painted");
+    assert!(all.contains("dunes"), "the bold segment is painted");
+}

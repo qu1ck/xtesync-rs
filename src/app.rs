@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use tokio::sync::mpsc;
 
 use crate::config::Config;
+use crate::covers::CoverCache;
 use crate::device::{DeviceClient, DeviceStatus, FileEntry};
 use crate::discovery::resolve_device;
 use crate::opds::{Entry, Nav, OpdsClient, Shelf};
@@ -23,6 +24,10 @@ pub enum Cmd {
     },
     Search(String),
     DownloadBook(usize),
+    /// Fetch + thumbnail one cover image; answered by `Ev::Cover` or `Ev::NoCover`.
+    FetchCover {
+        url: String,
+    },
     RefreshDevice,
     DeviceList(String),
     /// Upload every selected book; the worker downloads-then-uploads each.
@@ -56,6 +61,15 @@ pub enum Ev {
     Info(String),
     Warn(String),
     Error(String),
+    /// A cover arrived, decoded and scaled to `covers::MAX_COVER_HEIGHT`.
+    Cover {
+        url: String,
+        image: std::sync::Arc<egui::ColorImage>,
+    },
+    /// The cover fetch failed (404, non-image); the url is never requested again.
+    NoCover {
+        url: String,
+    },
 }
 
 /// Save/Cancel outcome of the Settings modal.
@@ -107,6 +121,9 @@ pub struct App {
     pub selected_file: Option<usize>,
     pub status_line: String,
     pub busy: bool,
+    /// Decoded cover thumbnails, LRU-evicted once the total pixel bytes exceed
+    /// `covers::CACHE_LIMIT` (200 MB).
+    pub covers: CoverCache,
     /// Commands sent and not yet answered by a worker event; keeps the frame loop
     /// repainting while a command is in flight, so events are never left undrained.
     pub pending: usize,
@@ -143,6 +160,7 @@ impl App {
             busy: false,
             pending: 0,
             toasts: ToastManager::new(),
+            covers: CoverCache::default(),
         };
         // Startup: load the OPDS root and probe the device.
         app.send(Cmd::LoadRoot);
@@ -229,6 +247,23 @@ impl App {
                 }
                 self.status_line = format!("{} books", self.books.len());
                 self.busy = false;
+                // Fetch every cover the feed advertises that is not cached and has not
+                // failed before; the rows paint them as they arrive.
+                let urls: Vec<String> = self
+                    .books
+                    .iter()
+                    .filter_map(|e| e.cover_url())
+                    .filter(|u| !self.covers.contains(u) && !self.covers.is_failed(u))
+                    .collect();
+                for url in urls {
+                    self.send(Cmd::FetchCover { url });
+                }
+            }
+            Ev::Cover { url, image } => {
+                self.covers.insert(&url, image);
+            }
+            Ev::NoCover { url } => {
+                self.covers.mark_failed(&url);
             }
             Ev::DeviceStatus(status) => {
                 self.status_line = format!(
@@ -429,27 +464,79 @@ impl App {
                         .corner_radius(6)
                         .inner_margin(egui::Margin::symmetric(6, 4))
                         .show(ui, |ui| {
+                            // Three sections: checkbox at the left, title and full
+                            // description in the middle, cover with the download button
+                            // under it at the right.
+                            let cover_url = entry.cover_url();
+                            let cover = cover_url.as_deref().and_then(|u| self.covers.get(u));
+                            let cover_w = cover
+                                .as_ref()
+                                .map(|c| c.size[0] as f32 + ui.spacing().item_spacing.x)
+                                .unwrap_or(0.0);
+                            let middle_w = (ui.available_width() - cover_w - 30.0).max(120.0);
+                            let top = ui.cursor().min.y;
                             ui.horizontal(|ui| {
                                 if open.is_none() {
                                     let mut ticked = selected;
-                                    if ui.checkbox(&mut ticked, "").changed() {
+                                    // The box rides at the vertical middle of the cover slot;
+                                    // rows without a cover keep the plain left position.
+                                    let slot_h =
+                                        cover.as_ref().map(|c| c.size[1] as f32).unwrap_or(0.0);
+                                    let box_w = ui.spacing().icon_width
+                                        + ui.spacing().button_padding.x * 2.0;
+                                    let slot = ui.allocate_ui_with_layout(
+                                        egui::Vec2::new(box_w, slot_h),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::TopDown,
+                                        ),
+                                        |ui| ui.checkbox(&mut ticked, ""),
+                                    );
+                                    if slot.inner.changed() {
                                         if ticked {
                                             self.selected_books.push(i);
                                         } else {
                                             self.selected_books.retain(|x| *x != i);
                                         }
                                     }
-                                    ui.label(format!("{} - {}", entry.title, entry.author));
-                                    if Button::new("Download")
-                                        .size(ButtonSize::Small)
-                                        .show(ui)
-                                        .clicked()
-                                    {
-                                        self.send(Cmd::DownloadBook(i));
+                                }
+                                ui.allocate_ui_with_layout(
+                                    egui::Vec2::new(middle_w, ui.available_height()),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} - {}",
+                                                entry.title, entry.author
+                                            ))
+                                            .strong()
+                                            .heading(),
+                                        );
+                                        // Calibre summaries are HTML; the whole text is laid
+                                        // out with its formatting, never truncated.
+                                        crate::html::render_segments(
+                                            ui,
+                                            &crate::html::html_segments(&entry.summary),
+                                        );
+                                    },
+                                );
+                                ui.vertical_centered(|ui| {
+                                    if let (Some(u), Some(image)) = (cover_url.as_ref(), &cover) {
+                                        let tex = ui.ctx().load_texture(
+                                            u,
+                                            image.clone(),
+                                            egui::TextureOptions::LINEAR,
+                                        );
+                                        ui.add(egui::Image::from_texture(&tex).max_height(300.0));
                                     }
-                                } else {
-                                    ui.label(format!("{} - {}", entry.title, entry.author));
-                                    if Button::new("Open")
+                                    if open.is_none() {
+                                        if Button::new("Download")
+                                            .size(ButtonSize::Small)
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            self.send(Cmd::DownloadBook(i));
+                                        }
+                                    } else if Button::new("Open")
                                         .size(ButtonSize::Small)
                                         .show(ui)
                                         .clicked()
@@ -459,15 +546,15 @@ impl App {
                                             title: entry.title.clone(),
                                         });
                                     }
-                                }
+                                });
                             });
-                            // Calibre summaries are HTML; render the subset as styled
-                            // runs, capped so a row stays compact.
-                            let segs = crate::html::truncate(
-                                &crate::html::html_segments(&entry.summary),
-                                160,
-                            );
-                            crate::html::render_segments(ui, &segs);
+                            // The cover slot is the row's bottom space; pad so the row
+                            // keeps that height when the text column is shorter.
+                            let used = ui.cursor().min.y - top;
+                            let want = cover.map(|c| c.size[1] as f32 + 26.0).unwrap_or(0.0);
+                            if want > used {
+                                ui.add_space(want - used);
+                            }
                         });
                 }
             });
@@ -826,6 +913,18 @@ async fn run(
             match opds.download(&entry, &cfg.staging_dir()).await {
                 Ok(path) => Ev::Info(format!("downloaded {} -> {}", entry.title, path.display())),
                 Err(e) => Ev::Error(format!("download of {} failed: {e}", entry.title)),
+            }
+        }
+        Cmd::FetchCover { url } => {
+            let Some(u) = url::Url::parse(&url).ok() else {
+                return Ev::NoCover { url };
+            };
+            match opds.bytes(&u).await {
+                Ok(bytes) => match crate::covers::thumbnail(&bytes) {
+                    Ok(image) => Ev::Cover { url, image },
+                    Err(_) => Ev::NoCover { url },
+                },
+                Err(_) => Ev::NoCover { url },
             }
         }
         Cmd::UploadBooks(idxs) => {

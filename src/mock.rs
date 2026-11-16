@@ -637,6 +637,17 @@ fn route_opds(root: &str, path: &str, query: &str) -> Response<Full<Bytes>> {
                         .insert("content-type", "application/epub+zip".parse().unwrap());
                     resp
                 }
+                [_id, "cover"] => {
+                    let id = _id.parse::<u32>().unwrap_or(0);
+                    let Some((w, h)) = BOOKS.iter().find(|b| b.id == id).and_then(|b| b.cover)
+                    else {
+                        return text_resp(StatusCode::NOT_FOUND, "no cover for this book");
+                    };
+                    let mut resp = Response::new(Full::new(Bytes::from(cover_bytes(w, h, id))));
+                    resp.headers_mut()
+                        .insert("content-type", "image/jpeg".parse().unwrap());
+                    resp
+                }
                 _ => text_resp(StatusCode::NOT_FOUND, "Not Found"),
             }
         }
@@ -660,6 +671,9 @@ pub struct Book {
     pub shelves: &'static [u32],
     /// Book comment as Calibre stores it: HTML markup.
     pub summary: &'static str,
+    /// The cover the mock serves: source width and height; None means the book has no
+    /// cover link at all.
+    pub cover: Option<(u32, u32)>,
 }
 
 pub const BOOKS: &[Book] = &[
@@ -668,6 +682,7 @@ pub const BOOKS: &[Book] = &[
         title: "Dune",
         author: "Frank Herbert",
         shelves: &[1],
+        cover: Some((250, 350)),
         summary: "<p>A <b>desert</b> planet with <em>dunes</em> and <i>spice</i>.</p>",
     },
     Book {
@@ -675,6 +690,7 @@ pub const BOOKS: &[Book] = &[
         title: "Neuromancer",
         author: "William Gibson",
         shelves: &[1, 2],
+        cover: Some((300, 420)),
         summary: "<p>Case is a <b>console cowboy</b>; see <a href=\"https://example.org/molly\">Molly</a>.</p>",
     },
     Book {
@@ -682,6 +698,7 @@ pub const BOOKS: &[Book] = &[
         title: "Foundation",
         author: "Isaac Asimov",
         shelves: &[1],
+        cover: Some((120, 160)),
         summary: "<div><p>Psychohistory predicts the <b>fall</b> of the Empire.</p><p><i>Seldon</i> plans the <b>Foundation</b>.</p></div>",
     },
     Book {
@@ -689,6 +706,7 @@ pub const BOOKS: &[Book] = &[
         title: "The Hobbit",
         author: "J. R. R. Tolkien",
         shelves: &[3],
+        cover: None,
         summary: "<p>Entropy & <b>ruin</b>, — a © note.</p>",
     },
 ];
@@ -904,15 +922,44 @@ fn catalog_feed(root: &str, query: &str) -> String {
 }
 
 fn book_entry(root: &str, book: &Book) -> String {
+    let min = book.id % 9 + 1;
+    let cover = book
+        .cover
+        .map(|_| {
+            format!(
+                "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"{root}/{id}/cover?2024-01-0{min}T00:00:00Z\" type=\"image/jpeg\"/>\n",
+                id = book.id,
+                min = min,
+                root = root
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "  <entry>\n    <title>{title}</title>\n    <id>urn:booklore:book:{id}</id>\n    <updated>2024-01-0{min}T00:00:00Z</updated>\n    <author><name>{author}</name></author>\n    <dc:language>en</dc:language>\n    <summary type=\"html\">{summary}</summary>\n    <link href=\"{root}/{id}/download?fileId={id}\" rel=\"http://opds-spec.org/acquisition\" type=\"application/epub+zip\" title=\"EPUB\"/>\n    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"{root}/{id}/cover?2024-01-0{min}T00:00:00Z\" type=\"image/jpeg\"/>\n  </entry>",
+        "  <entry>\n    <title>{title}</title>\n    <id>urn:booklore:book:{id}</id>\n    <updated>2024-01-0{min}T00:00:00Z</updated>\n    <author><name>{author}</name></author>\n    <dc:language>en</dc:language>\n    <summary type=\"html\">{summary}</summary>\n    <link href=\"{root}/{id}/download?fileId={id}\" rel=\"http://opds-spec.org/acquisition\" type=\"application/epub+zip\" title=\"EPUB\"/>\n{cover}  </entry>",
         id = book.id,
         title = escape(book.title),
         author = escape(book.author),
         summary = escape(book.summary),
-        min = book.id % 9 + 1,
+        min = min,
         root = root,
     )
+}
+
+/// A deterministic JPEG cover of the requested source size: a gradient keyed by `seed`,
+/// so tests get the same pixels for the same book id.
+pub fn cover_bytes(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    // JPEG cannot carry the alpha channel, so build an Rgb8 buffer.
+    let mut img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> = image::ImageBuffer::new(w, h);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let r = ((x + seed * 17) % 256) as u8;
+        let g = ((y + seed * 29) % 256) as u8;
+        let b = ((x * y + seed) % 256) as u8;
+        *pixel = image::Rgb([r, g, b]);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Jpeg)
+        .expect("encoding the mock cover as JPEG");
+    out.into_inner()
 }
 
 // ---------------------------------------------------------------------------

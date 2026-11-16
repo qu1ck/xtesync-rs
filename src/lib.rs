@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod config;
+pub mod covers;
 pub mod device;
 pub mod discovery;
 pub mod html;
