@@ -1025,7 +1025,7 @@ fn tree_trunks_center_under_their_parent_boxes() {
             .any(|p| (p.y - series_mid).abs() < 12.0 && (p.x - books_trunk).abs() < 0.6),
         "no dotted trunk reaching Series at x={books_trunk}"
     );
-    let box_rect = out
+    let box_shape = out
         .shapes
         .iter()
         .find_map(|c| match &c.shape {
@@ -1035,7 +1035,7 @@ fn tree_trunks_center_under_their_parent_boxes() {
                     && rect.width() <= 15.0
                     && (rect.center().y - series_mid).abs() < 12.0
                 {
-                    Some(rect)
+                    Some(r)
                 } else {
                     None
                 }
@@ -1043,6 +1043,31 @@ fn tree_trunks_center_under_their_parent_boxes() {
             _ => None,
         })
         .expect("Series row +/- box painted");
+    let box_rect = box_shape.rect;
+    // The box stroke must stand out from the panel it is painted on: the ardas
+    // border colour is ~12/255 above the panel fill, which the X4 display cannot
+    // resolve.
+    let panel_fill: Vec<egui::Color32> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Rect(r) => (r.rect.width() > 100.0
+                && r.rect.height() > 300.0
+                && r.rect.contains(box_rect.center()))
+            .then_some(r.fill),
+            _ => None,
+        })
+        .collect();
+    let fill = *panel_fill
+        .last()
+        .expect("the pane panel painted under the box");
+    let sum = |c: egui::Color32| -> i32 { c.to_array().iter().map(|v| *v as i32).sum() };
+    let delta = (sum(box_shape.stroke.color) - sum(fill)).abs();
+    assert!(
+        delta > 150,
+        "the +/- box stroke {:?} is only {delta}/765 off the panel fill {fill:?}: invisible",
+        box_shape.stroke.color
+    );
     // Every row's +/- box is centred 11px left of its name, so the box sits exactly on
     // the trunk column that runs down to its children; a child level is one indent
     // (18px) right of its parent's box centre.

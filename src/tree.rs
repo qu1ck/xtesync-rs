@@ -346,24 +346,27 @@ impl TreeView {
                 let expanded = self.is_expanded(&params.item.path);
                 let box_rect =
                     egui::Rect::from_center_size(cell_mid, Vec2::new(BOX_SIZE, BOX_SIZE));
+                // The panel fill sits only ~12/255 below `theme.border()`, so the box
+                // is drawn in the glyph's foreground colour: visible on the X4's
+                // low-contrast display, and in both themes.
                 ui.painter().rect_stroke(
                     box_rect,
                     2.0,
-                    Stroke::new(1.0_f32, params.theme.border()),
-                    egui::StrokeKind::Outside,
+                    Stroke::new(1.5_f32, params.theme.foreground()),
+                    egui::StrokeKind::Middle,
                 );
                 let mid = box_rect.center();
                 let arm = box_rect.width() / 2.0 - 2.0;
                 // Horizontal arm of the + / - glyph.
                 ui.painter().line_segment(
                     [Pos2::new(mid.x - arm, mid.y), Pos2::new(mid.x + arm, mid.y)],
-                    Stroke::new(1.0_f32, params.theme.foreground()),
+                    Stroke::new(1.5_f32, params.theme.foreground()),
                 );
                 // Vertical arm only when collapsed, so the box reads + / -.
                 if !expanded {
                     ui.painter().line_segment(
                         [Pos2::new(mid.x, mid.y - arm), Pos2::new(mid.x, mid.y + arm)],
-                        Stroke::new(1.0_f32, params.theme.foreground()),
+                        Stroke::new(1.5_f32, params.theme.foreground()),
                     );
                 }
                 if expanded {
