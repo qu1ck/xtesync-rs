@@ -19,6 +19,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() -> Result<()> {
+    xtesync::init_logging();
     let args: Vec<String> = std::env::args().collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

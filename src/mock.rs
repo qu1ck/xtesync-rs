@@ -83,7 +83,13 @@ pub async fn start_mock_device(
             };
             if &buf[..len] == b"hello" {
                 let reply = format!("crosspoint (on {});{}", udp_st.hostname, udp_st.ws_port);
+                tracing::debug!("mock device: hello from {from}, replying {reply}");
                 let _ = udp.send_to(reply.as_bytes(), from).await;
+            } else {
+                tracing::debug!(
+                    "mock device: {len} bytes from {from}, not hello: {}",
+                    String::from_utf8_lossy(&buf[..len])
+                );
             }
         }
     });
@@ -120,6 +126,7 @@ async fn handle_device(req: Request<Incoming>, st: DeviceState) -> Result<Respon
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    tracing::debug!("mock device: {method} {path} {query}");
     let content_type = req
         .headers()
         .get("content-type")

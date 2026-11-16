@@ -14,6 +14,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    xtesync::init_logging();
     let args: Vec<String> = std::env::args().collect();
     let root = PathBuf::from(flag(&args, "--root").unwrap_or_else(|| {
         std::env::temp_dir()

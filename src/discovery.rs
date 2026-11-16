@@ -71,7 +71,10 @@ pub async fn discover(targets: &[SocketAddr], timeout: Duration) -> Result<Vec<D
 
     for target in targets {
         // A target on an interface that does not support broadcast is skipped.
-        let _ = sock.send_to(HELLO.as_bytes(), target).await;
+        match sock.send_to(HELLO.as_bytes(), target).await {
+            Ok(_) => tracing::debug!("discovery: sent hello to {target}"),
+            Err(e) => tracing::debug!("discovery: send to {target} failed: {e}"),
+        }
     }
 
     let mut found: Vec<Discovered> = Vec::new();
@@ -83,18 +86,27 @@ pub async fn discover(targets: &[SocketAddr], timeout: Duration) -> Result<Vec<D
                 let msg = String::from_utf8_lossy(&buf[..len]);
                 if let Some(mut reply) = parse_reply(&msg) {
                     reply.ip = from.ip();
+                    tracing::debug!("discovery: reply from {from}: {msg}");
                     if !found
                         .iter()
                         .any(|f| f.ip == reply.ip && f.ws_port == reply.ws_port)
                     {
                         found.push(reply);
                     }
+                } else {
+                    tracing::debug!(
+                        "discovery: {len} bytes from {from}, not a crosspoint reply: {msg}"
+                    );
                 }
             }
             Ok(Err(e)) => return Err(e).context("receiving discovery reply"),
             Err(_) => break,
         }
     }
+    tracing::debug!(
+        "discovery: {timeout:?} elapsed, {} device(s) answered",
+        found.len()
+    );
     Ok(found)
 }
 
@@ -108,6 +120,12 @@ pub async fn resolve_device(
 ) -> Result<Resolved> {
     let found = discover(targets, timeout).await?;
     if let Some(d) = found.first() {
+        tracing::debug!(
+            "discovery: using discovered {}:{} hostname {}",
+            d.ip,
+            d.ws_port,
+            d.hostname
+        );
         return Ok(Resolved {
             host: d.ip.to_string(),
             ws_port: d.ws_port,
@@ -115,6 +133,10 @@ pub async fn resolve_device(
         });
     }
     if !cfg.device.manual_host.trim().is_empty() {
+        tracing::debug!(
+            "discovery: nothing answered, using device.manual_host {}",
+            cfg.device.manual_host.trim()
+        );
         return Ok(Resolved {
             host: cfg.device.manual_host.trim().to_string(),
             ws_port: 81,

@@ -8,3 +8,15 @@ pub mod discovery;
 pub mod html;
 pub mod mock;
 pub mod opds;
+
+/// Debug logging on stderr: `RUST_LOG` wins if set, otherwise the xtesync crate logs
+/// at debug, so discovery sends, replies, and mock traffic are visible from a
+/// terminal launch without any env var.
+pub fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::from_default_env()
+        .add_directive("xtesync=debug".parse().expect("default log filter"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
