@@ -124,6 +124,9 @@ pub struct App {
     /// Decoded cover thumbnails, LRU-evicted once the total pixel bytes exceed
     /// `covers::CACHE_LIMIT` (200 MB).
     pub covers: CoverCache,
+    /// The book row the pointer is over; the frame's response from the previous
+    /// frame, so the row fills one frame after the pointer enters it.
+    pub hovered_book: Option<usize>,
     /// Commands sent and not yet answered by a worker event; keeps the frame loop
     /// repainting while a command is in flight, so events are never left undrained.
     pub pending: usize,
@@ -161,6 +164,7 @@ impl App {
             pending: 0,
             toasts: ToastManager::new(),
             covers: CoverCache::default(),
+            hovered_book: None,
         };
         // Startup: load the OPDS root and probe the device.
         app.send(Cmd::LoadRoot);
@@ -445,6 +449,18 @@ impl App {
         }
 
         let theme = ui.ctx().armas_theme();
+
+        // Hover tints a row one notch off the pane background: lighter on a dark
+        // theme, darker on a light one.
+        let dark = ui.ctx().style().visuals.dark_mode;
+        let shade = |base: [u8; 3], f: f32| {
+            egui::Color32::from_rgb(
+                (base[0] as f32 * f).clamp(0.0, 255.0) as u8,
+                (base[1] as f32 * f).clamp(0.0, 255.0) as u8,
+                (base[2] as f32 * f).clamp(0.0, 255.0) as u8,
+            )
+        };
+        let hover_bg = shade(theme.colors.background, if dark { 1.08 } else { 0.92 });
         egui::ScrollArea::vertical()
             .id_salt("book_list")
             .auto_shrink([false, false])
@@ -453,13 +469,14 @@ impl App {
                     let open = entry.open_url();
                     let selected = self.selected_books.contains(&i);
                     // The frame paints its fill before the content, so a ticked row tints
-                    // without covering its text (arms' clickable Card paints over content).
                     let bg = if selected {
                         theme.accent()
+                    } else if self.hovered_book == Some(i) {
+                        hover_bg
                     } else {
                         egui::Color32::TRANSPARENT
                     };
-                    egui::Frame::new()
+                    let row = egui::Frame::new()
                         .fill(bg)
                         .corner_radius(6)
                         .inner_margin(egui::Margin::symmetric(6, 4))
@@ -589,6 +606,13 @@ impl App {
                                 ui.add_space(want - used);
                             }
                         });
+                    if row.response.hovered() && ui.rect_contains_pointer(row.response.rect) {
+                        // Repaint as the pointer leaves, so the tint clears.
+                        ui.ctx().request_repaint();
+                        self.hovered_book = Some(i);
+                    } else if self.hovered_book == Some(i) {
+                        self.hovered_book = None;
+                    }
                 }
             });
     }

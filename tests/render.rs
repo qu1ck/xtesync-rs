@@ -972,3 +972,83 @@ fn cover_less_row_still_shows_download_at_the_right_border() {
         row.height()
     );
 }
+
+#[test]
+fn hovering_a_book_row_tints_its_background() {
+    use armas::theme::Theme;
+    use egui::epaint::Shape;
+
+    let shade = |base: [u8; 3], f: f32| {
+        egui::Color32::from_rgb(
+            (base[0] as f32 * f).clamp(0.0, 255.0) as u8,
+            (base[1] as f32 * f).clamp(0.0, 255.0) as u8,
+            (base[2] as f32 * f).clamp(0.0, 255.0) as u8,
+        )
+    };
+    let expected = shade(Theme::dark().colors.background, 1.08);
+
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Fantasy".to_string(),
+        url: "http://opds.local/shelf/3".to_string(),
+        books: vec![
+            book("The Hobbit", "J. R. R. Tolkien"),
+            book("The Lord of the Rings", "J. R. R. Tolkien"),
+        ],
+        next: None,
+        prev: None,
+        per_page: None,
+        total: None,
+    });
+    let ctx = egui::Context::default();
+    let fills = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.rect.width() > 500.0
+                        && r.rect.height() > 40.0
+                        && r.rect.height() < 100.0 =>
+                {
+                    Some((r.rect, r.fill))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let out1 = render(&ctx, &mut app, 1);
+
+    let rows: Vec<egui::Rect> = fills(&out1).iter().map(|(r, _)| *r).collect();
+    assert_eq!(rows.len(), 2, "both book rows paint their frame");
+    let row0 = *rows.iter().min_by_key(|r| r.min.y as i32).unwrap();
+
+    let mut hover = RawInput::default();
+    hover.events.push(egui::Event::PointerMoved(row0.center()));
+    let _ = ctx.run(hover, |ctx| app.render(ctx));
+    let out3 = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+    let after = fills(&out3);
+    let tinted: Vec<(egui::Rect, egui::Color32)> = after
+        .iter()
+        .filter(|(_, f)| *f == expected)
+        .cloned()
+        .collect();
+    assert_eq!(
+        tinted.len(),
+        1,
+        "exactly one row paints the hover shade, fills: {after:?}"
+    );
+    assert!(
+        (tinted[0].0.min.y - row0.min.y).abs() < 1.0,
+        "the tint is on the hovered row, got {:?} vs hovered {:?} (rows: {rows:?})",
+        tinted[0].0,
+        row0
+    );
+    let clear = after
+        .iter()
+        .filter(|(r, f)| *f == egui::Color32::TRANSPARENT && (r.min.y - row0.min.y).abs() > 1.0)
+        .count();
+    assert_eq!(
+        clear, 1,
+        "the row under the pointer tints, the other stays clear"
+    );
+}
