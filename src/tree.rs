@@ -158,8 +158,10 @@ impl TreeView {
     }
 
     /// Paints a path as evenly spaced dots: the dotted tree line.
+    /// `muted_foreground` is the theme's grey; `border` is nearly background-coloured
+    /// in the dark theme, so dots painted with it vanish.
     fn dots(&self, ui: &Ui, path: &[egui::Pos2], color: egui::Color32) {
-        for shape in egui::epaint::Shape::dotted_line(path, color, 3.0, 0.6) {
+        for shape in egui::epaint::Shape::dotted_line(path, color, 3.0, 0.8) {
             ui.painter().add(shape);
         }
     }
@@ -263,7 +265,7 @@ impl TreeView {
                 let prefix_width = indent;
                 let (prefix_rect, _) = ui
                     .allocate_exact_size(Vec2::new(prefix_width, self.item_height), Sense::hover());
-                let line_color = params.theme.border();
+                let line_color = params.theme.muted_foreground();
                 let mid_y = prefix_rect.center().y;
 
                 for level in 0..params.depth {
@@ -347,7 +349,7 @@ impl TreeView {
                     self.dots(
                         ui,
                         &[Pos2::new(mid.x, mid.y), Pos2::new(mid.x, box_rect.bottom())],
-                        params.theme.border(),
+                        params.theme.muted_foreground(),
                     );
                 }
                 if box_response.clicked() {
