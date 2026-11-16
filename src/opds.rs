@@ -306,7 +306,6 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
                 if in_summary {
                     if matches!(name.as_bytes(), b"summary" | b"content") {
                         in_summary = false;
-                    b"title" => {
                         if let Some(e) = &mut entry {
                             e.summary = std::mem::take(&mut summary_markup);
                         }
@@ -318,50 +317,53 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
                     }
                 } else {
                     match name.as_bytes() {
-                            e.title = std::mem::take(&mut text);
-                        } else {
-                            feed.title = std::mem::take(&mut text);
+                        b"title" => {
+                            if let Some(e) = &mut entry {
+                                e.title = std::mem::take(&mut text);
+                            } else {
+                                feed.title = std::mem::take(&mut text);
+                            }
                         }
-                    }
-                    b"id" => {
-                        if let Some(e) = &mut entry {
-                            e.id = std::mem::take(&mut text);
-                        } else {
-                            feed.id = std::mem::take(&mut text);
+                        b"id" => {
+                            if let Some(e) = &mut entry {
+                                e.id = std::mem::take(&mut text);
+                            } else {
+                                feed.id = std::mem::take(&mut text);
+                            }
                         }
-                    }
-                    b"updated" => {
-                        if let Some(e) = &mut entry {
-                            e.updated = std::mem::take(&mut text);
+                        b"updated" => {
+                            if let Some(e) = &mut entry {
+                                e.updated = std::mem::take(&mut text);
+                            }
                         }
-                    }
-                    b"totalResults" => {
-                        let n = text.trim().parse().ok();
-                        if let Some(e) = &mut entry {
-                            e.num_entries = n;
-                        } else {
-                            feed.total = n;
+                        b"totalResults" => {
+                            let n = text.trim().parse().ok();
+                            if let Some(e) = &mut entry {
+                                e.num_entries = n;
+                            } else {
+                                feed.total = n;
+                            }
                         }
-                    }
-                    b"itemsPerPage" => {
-                        if !inside_entry {
-                            feed.per_page = text.trim().parse().ok();
+                        b"itemsPerPage" => {
+                            if !inside_entry {
+                                feed.per_page = text.trim().parse().ok();
+                            }
                         }
-                    }
-                    b"name" => in_author_name = false,
-                    b"author" => {
-                        if let Some(e) = &mut entry {
-                            e.author = std::mem::take(&mut author);
+                        b"name" => in_author_name = false,
+                        b"author" => {
+                            if let Some(e) = &mut entry {
+                                e.author = std::mem::take(&mut author);
+                            }
                         }
-                    }
-                    b"entry" => {
-                        if let Some(e) = entry.take() {
-                            feed.entries.push(e);
+                        b"entry" => {
+                            if let Some(e) = entry.take() {
+                                feed.entries.push(e);
+                            }
+                            inside_entry = false;
+                            text.clear();
                         }
-                        inside_entry = false;
-                        text.clear();
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             _ => {}
