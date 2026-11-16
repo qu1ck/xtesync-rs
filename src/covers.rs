@@ -1,17 +1,19 @@
 //! Cover images: decode, thumbnail to the row's cover slot, and keep in an LRU cache.
 //!
 //! Covers arrive as JPEG/PNG bytes from the OPDS `image/thumbnail` links. They are decoded
-//! once, scaled down to `MAX_COVER_HEIGHT`, and stored as `egui::ColorImage` so rows can paint
-//! them without re-decoding. The cache is capped by total pixel bytes; the least recently
+//! once, scaled down to the configured `cover_size` height, and stored as `egui::ColorImage`
+//! so rows can paint them without re-decoding. The cache is capped by total pixel bytes; the
 //! displayed cover is evicted first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use egui::ColorImage;
-
-/// Covers are scaled to at most this height; width follows the aspect ratio.
-pub const MAX_COVER_HEIGHT: u32 = 300;
+/// The configured cover height is clamped to this range.
+pub const MIN_COVER_SIZE: u32 = 30;
+pub const MAX_COVER_SIZE: u32 = 1000;
+/// Default cover height: width follows the aspect ratio.
+pub const DEFAULT_COVER_SIZE: u32 = 250;
 
 /// Eviction threshold: 200 MB of cached RGBA pixels.
 pub const CACHE_LIMIT: usize = 200 * 1024 * 1024;
@@ -91,6 +93,13 @@ impl CoverCache {
         }
     }
 
+    /// Drops every cached cover; sizes change with the configured cover height.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
     pub fn total(&self) -> usize {
         self.bytes
     }
@@ -109,15 +118,15 @@ pub fn pixel_bytes(image: &ColorImage) -> usize {
     image.size[0] * image.size[1] * 4
 }
 
-/// Decodes JPEG/PNG bytes and scales to `MAX_COVER_HEIGHT` at most.
-pub fn thumbnail(bytes: &[u8]) -> anyhow::Result<Arc<ColorImage>> {
+/// Decodes JPEG/PNG bytes and scales to `max_h` at most.
+pub fn thumbnail(bytes: &[u8], max_h: u32) -> anyhow::Result<Arc<ColorImage>> {
     use anyhow::Context as _;
     let image = image::load_from_memory(bytes).context("decoding cover image")?;
     let (w, h) = (image.width(), image.height());
     if w == 0 || h == 0 {
         anyhow::bail!("cover image has zero size");
     }
-    let (w, h) = scale_to_max_height(w, h);
+    let (w, h) = scale_to_max_height(w, h, max_h);
     let small = image.resize(w, h, image::imageops::FilterType::Lanczos3);
     let rgba = small.to_rgba8();
     Ok(Arc::new(ColorImage::from_rgba_unmultiplied(
@@ -126,11 +135,11 @@ pub fn thumbnail(bytes: &[u8]) -> anyhow::Result<Arc<ColorImage>> {
     )))
 }
 
-/// Target size keeping the aspect ratio, with the height capped at `MAX_COVER_HEIGHT`.
-pub fn scale_to_max_height(w: u32, h: u32) -> (u32, u32) {
-    if h <= MAX_COVER_HEIGHT {
+/// Target size keeping the aspect ratio, with the height capped at `max_h`.
+pub fn scale_to_max_height(w: u32, h: u32, max_h: u32) -> (u32, u32) {
+    if h <= max_h {
         return (w, h);
     }
-    let w = ((w as f64) * (MAX_COVER_HEIGHT as f64) / (h as f64)).round() as u32;
-    (w.max(1), MAX_COVER_HEIGHT)
+    let w = ((w as f64) * (max_h as f64) / (h as f64)).round() as u32;
+    (w.max(1), max_h)
 }

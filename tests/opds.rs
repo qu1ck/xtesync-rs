@@ -205,11 +205,12 @@ async fn cover_link_resolves_to_a_scaled_thumbnail() {
     let url = Url::parse(&cover).expect("cover url");
     let bytes = client.bytes(&url).await.expect("cover bytes");
     assert!(bytes.starts_with(&[0xFF, 0xD8]), "the cover is JPEG");
-    let image = xtesync::covers::thumbnail(&bytes).expect("thumbnail");
+    let size = xtesync::config::Config::default().cover_size();
+    let image = xtesync::covers::thumbnail(&bytes, size).expect("thumbnail");
     assert_eq!(
         image.size,
-        [214, 300],
-        "the 250x350 cover scales into the 300px slot"
+        [179, 250],
+        "the 250x350 cover scales into the default 250px slot"
     );
 }
 

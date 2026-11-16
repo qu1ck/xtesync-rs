@@ -195,6 +195,9 @@ fn settings_modal_shows_every_config_field() {
         "manual_host",
         "upload_dir",
         "staging_dir",
+        "Book cover thumbnail height (px, 30-1000)",
+        "cover_size",
+        "250",
         "dark",
         "light",
         "Save",
@@ -363,6 +366,57 @@ fn clicking_save_applies_config_and_closes_the_modal() {
     );
     assert_eq!(rx.try_recv().expect("reload"), Cmd::LoadRoot);
     assert_eq!(rx.try_recv().expect("reprobe"), Cmd::RefreshDevice);
+}
+
+#[test]
+fn saving_a_cover_size_clamps_it_and_drops_cached_covers() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
+    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    app.covers.insert(
+        "http://opds.local/covers/1.jpg",
+        xtesync::covers::thumbnail(
+            &xtesync::mock::cover_bytes(250, 350, 1),
+            app.cfg.cover_size(),
+        )
+        .expect("cover"),
+    );
+    assert_eq!(app.covers.len(), 1, "a cover is cached before the change");
+    app.settings_open = true;
+    app.cover_size_text = "4000".to_string();
+
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save button painted"),
+    );
+
+    assert_eq!(
+        app.cfg.gui.cover_size, 1000,
+        "4000 clamps to the configured maximum"
+    );
+    assert_eq!(
+        app.cover_size_text, "1000",
+        "the field shows the clamped value"
+    );
+    assert_eq!(
+        app.covers.len(),
+        0,
+        "cached covers are dropped so rows refetch at the new height"
+    );
+    let saved = std::fs::read_to_string(tmp.path().join("config.toml")).expect("saved file");
+    assert!(saved.contains("cover_size = 1000"), "{saved}");
+    assert_eq!(
+        rx.try_recv().expect("apply"),
+        Cmd::ApplyConfig(app.cfg.clone())
+    );
 }
 
 #[test]
@@ -736,8 +790,11 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
         title: String::new(),
     });
     let url = entry.cover_url().expect("cover link");
-    let image =
-        xtesync::covers::thumbnail(&xtesync::mock::cover_bytes(250, 350, 1)).expect("cover");
+    let image = xtesync::covers::thumbnail(
+        &xtesync::mock::cover_bytes(250, 350, 1),
+        app.cfg.cover_size(),
+    )
+    .expect("cover");
     let mut short = book_html(
         "Neuromancer",
         "William Gibson",
@@ -752,7 +809,11 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
     let url2 = short.cover_url().expect("cover link");
     app.covers.insert(
         &url2,
-        xtesync::covers::thumbnail(&xtesync::mock::cover_bytes(300, 420, 2)).expect("cover"),
+        xtesync::covers::thumbnail(
+            &xtesync::mock::cover_bytes(300, 420, 2),
+            app.cfg.cover_size(),
+        )
+        .expect("cover"),
     );
     app.covers.insert(&url, image);
     app.apply_event(Ev::Feed {
@@ -791,7 +852,7 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             match &c.shape {
                 Shape::Rect(r) => {
                     rects.push(r.rect);
-                    if r.rect.size() == egui::Vec2::new(214.0, 300.0) {
+                    if r.rect.size() == egui::Vec2::new(179.0, 250.0) {
                         covers.push(r.rect);
                     }
                     if r.rect.size() == egui::Vec2::new(14.0, 14.0) {
@@ -809,7 +870,7 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             }
         }
     }
-    assert_eq!(covers.len(), 2, "both rows paint the 214x300 cover");
+    assert_eq!(covers.len(), 2, "both rows paint the 179x250 cover");
     assert_eq!(boxes.len(), 2, "both rows paint the tick box");
     // The row frame spans the whole book pane; its right border is the target.
     let row = rects
@@ -834,7 +895,7 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             .expect("the box centered against this cover");
         let span = cover.min.x - tick.max.x;
         assert!(
-            span > row.width() - 214.0 - 44.0,
+            span > row.width() - 179.0 - 44.0,
             "the middle section takes all the space between the box and the cover, span {span}"
         );
         // The download button is under the cover, inside its column.

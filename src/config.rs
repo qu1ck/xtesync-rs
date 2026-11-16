@@ -57,16 +57,23 @@ fn default_staging_dir() -> String {
 pub struct GuiConfig {
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_cover_size")]
+    pub cover_size: u32,
 }
 
 fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_cover_size() -> u32 {
+    crate::covers::DEFAULT_COVER_SIZE
+}
+
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            cover_size: default_cover_size(),
         }
     }
 }
@@ -143,6 +150,13 @@ impl Config {
     pub fn dark_theme(&self) -> bool {
         self.gui.theme != "light"
     }
+
+    /// Book cover thumbnail height in pixels, clamped to `MIN_COVER_SIZE..=MAX_COVER_SIZE`.
+    pub fn cover_size(&self) -> u32 {
+        self.gui
+            .cover_size
+            .clamp(crate::covers::MIN_COVER_SIZE, crate::covers::MAX_COVER_SIZE)
+    }
 }
 
 fn expand_home(path: &str, home: &Path) -> PathBuf {
@@ -171,6 +185,19 @@ mod tests {
         assert_eq!(cfg.opds.base_url, "http://x/opds");
         assert_eq!(cfg.opds.username, "");
         assert_eq!(cfg.device.upload_dir, "/Books");
+    }
+
+    #[test]
+    fn cover_size_defaults_to_250_and_clamps_to_range() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.gui.cover_size, 250, "the default height is 250px");
+        assert_eq!(cfg.cover_size(), 250);
+        let cfg: Config = toml::from_str("[gui]\ncover_size = 4000\n").unwrap();
+        assert_eq!(cfg.cover_size(), 1000, "4000 clamps to the maximum");
+        let cfg: Config = toml::from_str("[gui]\ncover_size = 5\n").unwrap();
+        assert_eq!(cfg.cover_size(), 30, "5 clamps to the minimum");
+        let cfg: Config = toml::from_str("[gui]\ncover_size = 180\n").unwrap();
+        assert_eq!(cfg.cover_size(), 180, "in-range values pass through");
     }
 
     #[test]

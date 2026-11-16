@@ -124,6 +124,8 @@ pub struct App {
     /// Decoded cover thumbnails, LRU-evicted once the total pixel bytes exceed
     /// `covers::CACHE_LIMIT` (200 MB).
     pub covers: CoverCache,
+    /// Settings modal text for the cover thumbnail height; parsed and clamped on Save.
+    pub cover_size_text: String,
     /// The book row the pointer is over; the frame's response from the previous
     /// frame, so the row fills one frame after the pointer enters it.
     pub hovered_book: Option<usize>,
@@ -139,6 +141,7 @@ impl App {
             tx,
             rx,
             cfg: cfg.clone(),
+            cover_size_text: cfg.cover_size().to_string(),
             settings_draft: cfg,
             settings_open: false,
             settings_opened_frame: 0,
@@ -760,6 +763,12 @@ impl App {
                             d.gui.theme = "light".to_string();
                         }
                     });
+                    ui.add_space(10.0);
+                    ui.label("Book cover thumbnail height (px, 30-1000)");
+                    Input::new("250")
+                        .label("cover_size")
+                        .width(110.0)
+                        .show(ui, &mut self.cover_size_text);
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if Button::new("Save")
@@ -787,18 +796,30 @@ impl App {
         match action {
             ModalAction::Save => {
                 self.cfg = self.settings_draft.clone();
+                // An unparsable field keeps the previous size; any value lands in range.
+                let size = self
+                    .cover_size_text
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(self.cfg.gui.cover_size);
+                self.cfg.gui.cover_size =
+                    size.clamp(crate::covers::MIN_COVER_SIZE, crate::covers::MAX_COVER_SIZE);
+                self.cover_size_text = self.cfg.gui.cover_size.to_string();
                 // Persist on the UI thread: closing the app right after Save must not lose the
                 // write queued to the worker's runtime.
                 if let Err(e) = self.cfg.save() {
                     self.status_line = format!("saving settings failed: {e}");
                 }
                 self.settings_open = false;
+                // Cached covers are scaled for the old height; rows refetch at the new one.
+                self.covers.clear();
                 self.send(Cmd::ApplyConfig(self.cfg.clone()));
                 self.send(Cmd::LoadRoot);
                 self.send(Cmd::RefreshDevice);
             }
             ModalAction::Cancel => {
                 self.settings_draft = self.cfg.clone();
+                self.cover_size_text = self.cfg.cover_size().to_string();
                 self.settings_open = false;
             }
             ModalAction::Stay => {
@@ -816,6 +837,7 @@ impl App {
                     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 if settled && (clicked_outside || escape) {
                     self.settings_draft = self.cfg.clone();
+                    self.cover_size_text = self.cfg.cover_size().to_string();
                     self.settings_open = false;
                 }
             }
@@ -843,6 +865,7 @@ impl App {
                     .clicked()
                 {
                     self.settings_draft = self.cfg.clone();
+                    self.cover_size_text = self.cfg.cover_size().to_string();
                     self.settings_open = true;
                     self.settings_opened_frame = self.frame;
                 }
@@ -977,7 +1000,7 @@ async fn run(
                 return Ev::NoCover { url };
             };
             match opds.bytes(&u).await {
-                Ok(bytes) => match crate::covers::thumbnail(&bytes) {
+                Ok(bytes) => match crate::covers::thumbnail(&bytes, cfg.cover_size()) {
                     Ok(image) => Ev::Cover { url, image },
                     Err(_) => Ev::NoCover { url },
                 },
