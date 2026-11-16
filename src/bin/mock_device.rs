@@ -2,8 +2,8 @@
 //! HTTP file endpoints, backed by a directory that stands in for the SD card.
 
 use anyhow::{Context as _, Result};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-
 use xtesync::mock::start_mock_device;
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -28,13 +28,41 @@ async fn main() -> Result<()> {
     std::fs::write(root.join(".crosspoint/wifi.json"), "{}").context("writing credential store")?;
 
     let hostname = flag(&args, "--hostname").unwrap_or_else(|| "mockcrosspoint".to_string());
-    let ws_port: u16 = flag(&args, "--ws-port")
-        .map(|s| s.parse())
-        .context("--ws-port must be a number")?
-        .unwrap_or(81);
+    let ws_port: u16 = match flag(&args, "--ws-port") {
+        Some(s) => s.parse().context("--ws-port must be a number")?,
+        None => 81,
+    };
     let show_hidden = args.iter().any(|a| a == "--show-hidden");
+    // --addr is the interface the mock listens on, for manual tests against a real
+    // app on the LAN. HTTP binds to `--addr`:`--ws-port` (the port the discovery
+    // reply advertises), UDP to `--addr`:`--udp-port`; without --addr both bind
+    // loopback with ephemeral ports, the test default.
+    let addr: IpAddr = match flag(&args, "--addr") {
+        Some(s) => s.parse().context("--addr must be an IP address")?,
+        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let udp_port: u16 = match flag(&args, "--udp-port") {
+        Some(s) => s.parse().context("--udp-port must be a number")?,
+        None => 0,
+    };
+    let (http_bind, udp_bind) = if args.iter().any(|a| a == "--addr") {
+        (
+            SocketAddr::new(addr, ws_port),
+            SocketAddr::new(addr, udp_port),
+        )
+    } else {
+        (xtesync::mock::mock_bind(), xtesync::mock::mock_bind())
+    };
 
-    let dev = start_mock_device(root.clone(), &hostname, ws_port, show_hidden).await?;
+    let dev = start_mock_device(
+        root.clone(),
+        &hostname,
+        ws_port,
+        show_hidden,
+        http_bind,
+        udp_bind,
+    )
+    .await?;
     println!(
         "mock device http={} udp={} hostname={hostname} ws_port={ws_port} root={}",
         dev.http_addr,

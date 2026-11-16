@@ -18,9 +18,16 @@ fn mock_sd_root() -> TempDir {
 #[tokio::test]
 async fn hello_reply_yields_hostname_and_websocket_port() {
     let tmp = mock_sd_root();
-    let dev = start_mock_device(tmp.path().to_path_buf(), "mockx4", 81, false)
-        .await
-        .expect("mock device");
+    let dev = start_mock_device(
+        tmp.path().to_path_buf(),
+        "mockx4",
+        81,
+        false,
+        xtesync::mock::mock_bind(),
+        xtesync::mock::mock_bind(),
+    )
+    .await
+    .expect("mock device");
     let targets = [SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
     let found = discover(&targets, Duration::from_millis(1000))
         .await
@@ -47,9 +54,16 @@ async fn discovery_times_out_when_nothing_answers() {
 #[tokio::test]
 async fn discovered_device_beats_manual_host() {
     let tmp = mock_sd_root();
-    let dev = start_mock_device(tmp.path().to_path_buf(), "mockx4", 81, false)
-        .await
-        .expect("mock device");
+    let dev = start_mock_device(
+        tmp.path().to_path_buf(),
+        "mockx4",
+        81,
+        false,
+        xtesync::mock::mock_bind(),
+        xtesync::mock::mock_bind(),
+    )
+    .await
+    .expect("mock device");
     let mut cfg = Config::default();
     cfg.device.manual_host = "192.168.4.1".to_string();
     let targets = [SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];

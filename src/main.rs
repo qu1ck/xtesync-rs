@@ -101,7 +101,15 @@ async fn discover_cli() -> Result<()> {
 async fn smoke() -> Result<()> {
     let root = std::env::temp_dir().join("xtesync-smoke-sd");
     std::fs::create_dir_all(root.join("Books")).context("creating mock SD Books folder")?;
-    let dev = start_mock_device(root.clone(), "smokex4", 81, false).await?;
+    let dev = start_mock_device(
+        root.clone(),
+        "smokex4",
+        81,
+        false,
+        xtesync::mock::mock_bind(),
+        xtesync::mock::mock_bind(),
+    )
+    .await?;
     let targets = [SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
     let found = discover(&targets, Duration::from_secs(2)).await?;
     let device = found

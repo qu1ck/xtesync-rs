@@ -49,9 +49,16 @@ fn status() -> DeviceStatus {
 async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("Books")).expect("Books");
-    let dev = start_mock_device(tmp.path().to_path_buf(), "mockx4", 81, false)
-        .await
-        .expect("mock device");
+    let dev = start_mock_device(
+        tmp.path().to_path_buf(),
+        "mockx4",
+        81,
+        false,
+        xtesync::mock::mock_bind(),
+        xtesync::mock::mock_bind(),
+    )
+    .await
+    .expect("mock device");
     let srv = start_mock_opds(MockOpdsConfig {
         username: "mockuser".to_string(),
         password: "mockpass".to_string(),

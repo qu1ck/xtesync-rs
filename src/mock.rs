@@ -41,20 +41,29 @@ struct DeviceState {
     show_hidden: bool,
 }
 
-/// Starts a mock device whose SD card lives in `root`; ports are ephemeral.
+/// Loopback with an ephemeral port: the default bind for tests, `--smoke`, and a
+/// mock launched without `--addr`.
+pub fn mock_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+/// Starts a mock device whose SD card lives in `root`. `http_addr` and `udp_addr`
+/// are the real bind addresses; a zero port means the OS picks an ephemeral one.
 pub async fn start_mock_device(
     root: PathBuf,
     hostname: &str,
     ws_port: u16,
     show_hidden: bool,
+    http_addr: SocketAddr,
+    udp_addr: SocketAddr,
 ) -> Result<MockDevice> {
-    let listener = TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind(http_addr)
         .await
-        .context("binding mock device HTTP")?;
+        .context("binding mock device HTTP to {http_addr}")?;
     let http_addr = listener.local_addr().context("mock device HTTP addr")?;
-    let udp = UdpSocket::bind("127.0.0.1:0")
+    let udp = UdpSocket::bind(udp_addr)
         .await
-        .context("binding mock device UDP")?;
+        .context("binding mock device UDP to {udp_addr}")?;
     let udp_addr = udp.local_addr().context("mock device UDP addr")?;
 
     let st = DeviceState {

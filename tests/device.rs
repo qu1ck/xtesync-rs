@@ -18,9 +18,16 @@ async fn mock_device() -> (TempDir, DeviceClient) {
     std::fs::write(root.join(".crosspoint/wifi.json"), b"{\"ssid\":\"x\"}").expect("wifi.json");
     std::fs::write(root.join("Books/Existing.epub"), b"PKexisting book bytes").expect("Existing");
     std::fs::write(root.join("Books/notes.txt"), b"plain text").expect("notes");
-    let dev = start_mock_device(root, "mockx4", 81, false)
-        .await
-        .expect("mock device");
+    let dev = start_mock_device(
+        root,
+        "mockx4",
+        81,
+        false,
+        xtesync::mock::mock_bind(),
+        xtesync::mock::mock_bind(),
+    )
+    .await
+    .expect("mock device");
     let client = DeviceClient::new(&dev.http_addr.to_string()).expect("client");
     (tmp, client)
 }
