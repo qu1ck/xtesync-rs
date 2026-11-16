@@ -1,0 +1,145 @@
+//! xtesync entry point: GUI app, plus `--smoke` for a headless self-check.
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use armas::ext::ArmasContextExt;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use xtesync::app::{App, worker};
+use xtesync::config::{Config, OpdsConfig};
+use xtesync::device::DeviceClient;
+use xtesync::discovery::discover;
+use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
+use xtesync::opds::OpdsClient;
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting tokio runtime")?;
+
+    if args.iter().any(|a| a == "--smoke") {
+        return rt.block_on(smoke());
+    }
+
+    let mut cfg = Config::load()?;
+    if let Some(host) = flag(&args, "--device") {
+        cfg.device.manual_host = host;
+    }
+    if let Some(url) = flag(&args, "--opds") {
+        cfg.opds.base_url = url;
+    }
+    if let Some(user) = flag(&args, "--user") {
+        cfg.opds.username = user;
+    }
+    if let Some(pass) = flag(&args, "--pass") {
+        cfg.opds.password = pass;
+    }
+
+    let (tx_cmd, rx_cmd) = tokio::sync::mpsc::channel::<xtesync::app::Cmd>(32);
+    let (tx_ev, rx_ev) = tokio::sync::mpsc::channel::<xtesync::app::Ev>(32);
+    rt.spawn(worker(cfg.clone(), rx_cmd, tx_ev));
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "xtesync",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_armas_theme(armas::prelude::Theme::dark());
+            Ok(Box::new(App::new(tx_cmd, rx_ev)))
+        }),
+    )
+    .map_err(|e| anyhow!("eframe failed: {e}"))?;
+    Ok(())
+}
+
+/// Headless self-check: mock device + mock OPDS in-process, exercising discovery,
+/// device file ops, and OPDS browse/search/download. Run with `xvfb-run -a cargo run -- --smoke`.
+async fn smoke() -> Result<()> {
+    let root = std::env::temp_dir().join("xtesync-smoke-sd");
+    std::fs::create_dir_all(root.join("Books")).context("creating mock SD Books folder")?;
+    let dev = start_mock_device(root.clone(), "smokex4", 81, false).await?;
+    let targets = [SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
+    let found = discover(&targets, Duration::from_secs(2)).await?;
+    let device = found
+        .first()
+        .context("no mock device answered UDP `hello`")?;
+    println!(
+        "discovered {} at {} (ws_port {}), http {}",
+        device.hostname, device.ip, device.ws_port, dev.http_addr
+    );
+    if device.hostname != "smokex4" || device.ws_port != 81 {
+        bail!("unexpected discovery reply: {device:?}");
+    }
+
+    let client = DeviceClient::new(&dev.http_addr.to_string())?;
+    let status = client.status().await?;
+    println!(
+        "device status: {} fw {} mode {}",
+        status.device, status.version, status.mode
+    );
+    let names: Vec<String> = client
+        .list("/Books")
+        .await?
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    println!("list /Books: {names:?}");
+    let local = root.join("Smoke.epub");
+    std::fs::write(&local, b"PKsmoke bytes").context("writing smoke epub")?;
+    let msg = client.upload(&local, "/Books", false).await?;
+    println!("upload: {msg}");
+    let names: Vec<String> = client
+        .list("/Books")
+        .await?
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    println!("after upload: {names:?}");
+    client.delete(&["/Books/Smoke.epub".to_string()]).await?;
+    println!("deleted /Books/Smoke.epub");
+
+    let srv = start_mock_opds(MockOpdsConfig {
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+        root_path: "/api/v1/opds".to_string(),
+    })
+    .await?;
+    let opds_cfg = OpdsConfig {
+        base_url: format!("http://{}/api/v1/opds", srv.addr),
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+    };
+    let opds = OpdsClient::new(&opds_cfg)?;
+    let (nav, shelves) = opds.browse().await?;
+    println!(
+        "opds root: {} nav entries, shelves {:?}",
+        nav.len(),
+        shelves.iter().map(|s| s.title.clone()).collect::<Vec<_>>()
+    );
+    let hits = opds.search("dune").await?;
+    let first = hits.entries.first().context("search found no book")?;
+    println!(
+        "search dune: {} hits, first {}",
+        hits.entries.len(),
+        first.title
+    );
+    let path = opds
+        .download(first, &std::env::temp_dir().join("xtesync-smoke-epub"))
+        .await?;
+    println!(
+        "downloaded {} ({} bytes)",
+        path.display(),
+        std::fs::metadata(&path)?.len()
+    );
+    Ok(())
+}

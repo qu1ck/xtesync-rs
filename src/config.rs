@@ -1,0 +1,168 @@
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// OPDS server connection. Password is stored in the config file (mode 0600).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct OpdsConfig {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// Device access. `manual_host` is the fallback when UDP broadcast discovery fails.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeviceConfig {
+    #[serde(default)]
+    pub manual_host: String,
+    #[serde(default = "default_upload_dir")]
+    pub upload_dir: String,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            manual_host: String::new(),
+            upload_dir: default_upload_dir(),
+        }
+    }
+}
+
+fn default_upload_dir() -> String {
+    "/Books".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PathsConfig {
+    #[serde(default = "default_staging_dir")]
+    pub staging_dir: String,
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            staging_dir: default_staging_dir(),
+        }
+    }
+}
+
+fn default_staging_dir() -> String {
+    "$HOME/.cache/xtesync".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct GuiConfig {
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Config {
+    #[serde(default)]
+    pub opds: OpdsConfig,
+    #[serde(default)]
+    pub device: DeviceConfig,
+    #[serde(default)]
+    pub paths: PathsConfig,
+    #[serde(default)]
+    pub gui: GuiConfig,
+}
+
+impl Config {
+    /// Config file location: `$XTESYNC_CONFIG` if set, else `~/.config/xtesync/config.toml`.
+    pub fn file_path() -> Result<PathBuf> {
+        if let Ok(p) = std::env::var("XTESYNC_CONFIG") {
+            return Ok(PathBuf::from(p));
+        }
+        let home = std::env::var("HOME").context("$HOME is not set")?;
+        Ok(PathBuf::from(home).join(".config/xtesync/config.toml"))
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = Self::file_path()?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Writes the config file with mode 0600 (secrets live in plain text).
+    pub fn save(&self) -> Result<()> {
+        let path = Self::file_path()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let body = toml::to_string_pretty(self).context("serializing config")?;
+        std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Staging directory for downloaded books, with `$HOME` expanded.
+    pub fn staging_dir(&self) -> PathBuf {
+        let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
+        expand_home(&self.paths.staging_dir, &home)
+    }
+
+    pub fn dark_theme(&self) -> bool {
+        self.gui.theme != "light"
+    }
+}
+
+fn expand_home(path: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("$HOME/") {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_round_trip_through_toml() {
+        let cfg = Config::default();
+        let body = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&body).unwrap();
+        assert_eq!(cfg, back);
+        assert_eq!(cfg.device.upload_dir, "/Books");
+    }
+
+    #[test]
+    fn partial_file_fills_missing_keys_with_defaults() {
+        let cfg: Config = toml::from_str("[opds]\nbase_url = \"http://x/opds\"\n").unwrap();
+        assert_eq!(cfg.opds.base_url, "http://x/opds");
+        assert_eq!(cfg.opds.username, "");
+        assert_eq!(cfg.device.upload_dir, "/Books");
+    }
+
+    #[test]
+    fn staging_dir_expands_home() {
+        let home = PathBuf::from("/tmp/xtesync-home");
+        assert_eq!(
+            expand_home("$HOME/.cache/xtesync", &home),
+            PathBuf::from("/tmp/xtesync-home/.cache/xtesync")
+        );
+        assert_eq!(
+            expand_home("/srv/staging", &home),
+            PathBuf::from("/srv/staging")
+        );
+    }
+}

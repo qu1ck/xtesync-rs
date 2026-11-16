@@ -1,0 +1,148 @@
+//! Crosspoint UDP discovery: send `hello` to port 8134, read the reply.
+//!
+//! Reply format (from `docs/webserver-endpoints.md`):
+//! `crosspoint (on <hostname>);<websocket upload port>`
+
+use anyhow::{Context as _, Result, bail};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use crate::config::Config;
+
+pub const DISCOVERY_PORT: u16 = 8134;
+pub const HELLO: &str = "hello";
+
+/// How a device was located.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Via {
+    Discovery,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Discovered {
+    /// Hostname the device reported.
+    pub hostname: String,
+    /// WebSocket upload port from the reply (the HTTP server is port 80).
+    pub ws_port: u16,
+    /// IP the reply came from — the address to talk HTTP to.
+    pub ip: IpAddr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    pub host: String,
+    pub ws_port: u16,
+    pub via: Via,
+}
+
+/// Parses `crosspoint (on hostname);81`. Returns None for anything else.
+pub fn parse_reply(msg: &str) -> Option<Discovered> {
+    let rest = msg.strip_prefix("crosspoint (on ")?;
+    let (hostname, tail) = rest.split_once(");")?;
+    if hostname.is_empty() {
+        return None;
+    }
+    let ws_port = tail.trim().parse().ok()?;
+    Some(Discovered {
+        hostname: hostname.to_string(),
+        ws_port,
+        ip: IpAddr::from([0, 0, 0, 0]),
+    })
+}
+
+/// Default broadcast targets: the global broadcast address on the discovery port.
+pub fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
+    vec![SocketAddr::from(([255, 255, 255, 255], port))]
+}
+
+/// Sends `hello` to every target and collects distinct replies until `timeout`.
+pub async fn discover(targets: &[SocketAddr], timeout: Duration) -> Result<Vec<Discovered>> {
+    let std_sock =
+        std::net::UdpSocket::bind(("0.0.0.0", 0)).context("binding UDP discovery socket")?;
+    std_sock
+        .set_broadcast(true)
+        .context("enabling UDP broadcast")?;
+    // tokio requires a non-blocking fd when adopting a std socket.
+    std_sock
+        .set_nonblocking(true)
+        .context("setting UDP socket non-blocking")?;
+    let sock = tokio::net::UdpSocket::from_std(std_sock).context("adopting UDP socket")?;
+
+    for target in targets {
+        // A target on an interface that does not support broadcast is skipped.
+        let _ = sock.send_to(HELLO.as_bytes(), target).await;
+    }
+
+    let mut found: Vec<Discovered> = Vec::new();
+    let mut buf = [0u8; 256];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, from))) => {
+                let msg = String::from_utf8_lossy(&buf[..len]);
+                if let Some(mut reply) = parse_reply(&msg) {
+                    reply.ip = from.ip();
+                    if !found
+                        .iter()
+                        .any(|f| f.ip == reply.ip && f.ws_port == reply.ws_port)
+                    {
+                        found.push(reply);
+                    }
+                }
+            }
+            Ok(Err(e)) => return Err(e).context("receiving discovery reply"),
+            Err(_) => break,
+        }
+    }
+    Ok(found)
+}
+
+/// Locates a device: UDP discovery first, then `device.manual_host` from config.
+pub async fn resolve_device(cfg: &Config, timeout: Duration) -> Result<Resolved> {
+    let found = discover(&broadcast_targets(DISCOVERY_PORT), timeout).await?;
+    if let Some(d) = found.first() {
+        return Ok(Resolved {
+            host: d.ip.to_string(),
+            ws_port: d.ws_port,
+            via: Via::Discovery,
+        });
+    }
+    if !cfg.device.manual_host.trim().is_empty() {
+        return Ok(Resolved {
+            host: cfg.device.manual_host.trim().to_string(),
+            ws_port: 81,
+            via: Via::Manual,
+        });
+    }
+    bail!(
+        "no Crosspoint device answered UDP `hello` on port {DISCOVERY_PORT}; \
+         set device.manual_host in the config as a fallback"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_documented_reply() {
+        let r = parse_reply("crosspoint (on crosspoint.local);81").unwrap();
+        assert_eq!(r.hostname, "crosspoint.local");
+        assert_eq!(r.ws_port, 81);
+    }
+
+    #[test]
+    fn rejects_malformed_replies() {
+        assert!(parse_reply("hello").is_none());
+        assert!(parse_reply("crosspoint (on );81").is_none());
+        assert!(parse_reply("crosspoint (on host);port").is_none());
+        assert!(parse_reply("other (on host);81").is_none());
+    }
+
+    #[test]
+    fn broadcast_target_uses_discovery_port() {
+        let t = broadcast_targets(8134);
+        assert_eq!(t[0], SocketAddr::from(([255, 255, 255, 255], 8134)));
+    }
+}

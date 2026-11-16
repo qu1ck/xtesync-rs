@@ -1,0 +1,154 @@
+//! OPDS browsing, shelves, search, acquisition download against the mock server.
+
+use tempfile::TempDir;
+use url::Url;
+
+use xtesync::config::OpdsConfig;
+use xtesync::mock::{MockOpdsConfig, start_mock_opds};
+
+async fn mock_server(user: &str, pass: &str) -> (MockOpdsConfig, OpdsConfig) {
+    let cfg = MockOpdsConfig {
+        username: user.to_string(),
+        password: pass.to_string(),
+        root_path: "/api/v1/opds".to_string(),
+    };
+    let srv = start_mock_opds(cfg.clone()).await.expect("mock opds");
+    let client_cfg = OpdsConfig {
+        base_url: format!("http://{}/api/v1/opds", srv.addr),
+        username: user.to_string(),
+        password: pass.to_string(),
+    };
+    (cfg, client_cfg)
+}
+
+#[tokio::test]
+async fn root_offers_navigation_and_a_search_template() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let root = client.root().await.expect("root feed");
+    assert_eq!(root.title, "Grimmory Catalog");
+    let nav = root.nav();
+    let titles: Vec<&str> = nav.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["All Books", "Recently Added", "Libraries", "Shelves"],
+        "navigation comes from root entries: {root:?}"
+    );
+    assert!(
+        nav.iter().all(|n| n.href.starts_with("http://")),
+        "nav hrefs resolved to absolute: {root:?}"
+    );
+    // The root advertises a search document, not a template, so the template comes
+    // from the OpenSearchDescription at `search.opds`.
+    let template = client
+        .search_template(&root)
+        .await
+        .expect("search template")
+        .expect("root advertises a search link");
+    assert!(
+        template.contains("{searchTerms}") && template.contains("/catalog?q="),
+        "template from search.opds: {template}"
+    );
+    assert!(
+        root.links.iter().all(|l| l.href.starts_with("http://")),
+        "links resolved to absolute"
+    );
+}
+
+#[tokio::test]
+async fn shelves_are_listed_and_a_shelf_feed_lists_books() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let shelves = client.shelves().await.expect("shelves");
+    let titles: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["Sci-Fi", "Cyberpunk", "Fantasy"]);
+
+    let url = Url::parse(&shelves[0].href).expect("shelf url");
+    let shelf = client.feed(&url).await.expect("shelf feed");
+    assert_eq!(shelf.entries.len(), 3, "three Sci-Fi books");
+    assert!(
+        shelf.entries.iter().all(|e| e.acquisition().is_some()),
+        "every entry is acquirable"
+    );
+    assert!(
+        shelf.entries.iter().all(|e| e.summary.is_empty()),
+        "catalog entries carry no content text: {shelf:?}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_pagination_reports_next_page() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let url = Url::parse(&format!("{}/catalog?shelfId=1&size=2", client_cfg.base_url))
+        .expect("catalog url");
+    let feed = client.feed(&url).await.expect("first page");
+    assert_eq!(feed.entries.len(), 2, "one page of two books");
+    let next = feed
+        .links
+        .iter()
+        .find(|l| l.rel == "next")
+        .expect("next link");
+    assert!(
+        next.href.contains("page=2") && next.href.contains("shelfId=1"),
+        "next page link: {next:?}"
+    );
+    let next_url = Url::parse(&next.href).expect("next url");
+    let page2 = client.feed(&next_url).await.expect("page 2");
+    assert_eq!(page2.entries.len(), 1, "last page has the third book");
+    assert!(
+        !page2.links.iter().any(|l| l.rel == "next"),
+        "no next page at the end"
+    );
+}
+
+#[tokio::test]
+async fn search_matches_title_and_author() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let by_title = client.search("dune").await.expect("search dune");
+    assert_eq!(by_title.entries.len(), 1);
+    assert_eq!(by_title.entries[0].title, "Dune");
+
+    let by_author = client.search("gibson").await.expect("search gibson");
+    assert_eq!(by_author.entries.len(), 1);
+    assert_eq!(by_author.entries[0].title, "Neuromancer");
+
+    let none = client.search("nonexistent").await.expect("search empty");
+    assert!(none.entries.is_empty());
+}
+
+#[tokio::test]
+async fn acquisition_download_writes_an_epub_file() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let books_url = Url::parse(&format!("{}/catalog?page=1&size=50", client_cfg.base_url))
+        .expect("catalog url");
+    let books = client.feed(&books_url).await.expect("catalog feed");
+    let entry = books
+        .entries
+        .iter()
+        .find(|e| e.title == "Dune")
+        .expect("Dune entry");
+    let tmp = TempDir::new().expect("tempdir");
+    let path = client.download(entry, tmp.path()).await.expect("download");
+    assert_eq!(path.file_name().unwrap().to_string_lossy(), "Dune.epub");
+    let bytes = std::fs::read(&path).expect("read");
+    assert!(bytes.starts_with(b"PK"), "epub is a zip archive");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    assert!(text.contains("mimetype"), "zip contains mimetype entry");
+    assert!(bytes.len() > 200, "non-trivial size, got {}", bytes.len());
+}
+
+#[tokio::test]
+async fn wrong_password_is_a_login_error() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let bad = OpdsConfig {
+        base_url: client_cfg.base_url,
+        username: "mockuser".to_string(),
+        password: "wrong".to_string(),
+    };
+    let client = xtesync::opds::OpdsClient::new(&bad).expect("client");
+    let err = client.root().await.expect_err("401 must be an error");
+    assert!(err.to_string().contains("401"), "{err}");
+}
