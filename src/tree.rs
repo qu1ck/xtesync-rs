@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 const ITEM_GAP: f32 = 0.0;
 const ITEM_PADDING_X: f32 = 8.0;
 const CORNER_RADIUS: f32 = 4.0;
-const INDENT_WIDTH: f32 = 16.0;
+const INDENT_WIDTH: f32 = BOX_SIZE + BOX_GAP;
 /// The +/- box column, left of every folder row; files reserve the same width so
 /// their names line up with folder names.
 const BOX_SIZE: f32 = 14.0;
@@ -157,6 +157,13 @@ impl TreeView {
         }
     }
 
+    /// Paints a path as evenly spaced dots: the dotted tree line.
+    fn dots(&self, ui: &Ui, path: &[egui::Pos2], color: egui::Color32) {
+        for shape in egui::epaint::Shape::dotted_line(path, color, 3.0, 0.6) {
+            ui.painter().add(shape);
+        }
+    }
+
     /// Show the tree view.
     pub fn show(&mut self, ui: &mut Ui) -> TreeViewResponse {
         let theme = ui.ctx().armas_theme();
@@ -250,40 +257,59 @@ impl TreeView {
         let show_lines = self.show_lines && params.depth > 0;
 
         ui.horizontal(|ui| {
-            // Tree lines prefix.
+            // Tree lines prefix: one dotted trunk column per indent cell, each column
+            // centred exactly under the parent folder's +/- box.
             if show_lines {
                 let prefix_width = indent;
                 let (prefix_rect, _) = ui
                     .allocate_exact_size(Vec2::new(prefix_width, self.item_height), Sense::hover());
-
                 let line_color = params.theme.border();
+                let mid_y = prefix_rect.center().y;
 
                 for level in 0..params.depth {
-                    let level_x =
-                        prefix_rect.left() + (level as f32 * INDENT_WIDTH) + INDENT_WIDTH / 2.0;
+                    let trunk_x =
+                        prefix_rect.left() + level as f32 * INDENT_WIDTH + INDENT_WIDTH / 2.0;
                     let ancestor_is_last =
                         level < params.levels_last.len() && params.levels_last[level];
-                    if !ancestor_is_last {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(level_x, prefix_rect.top()),
-                                Pos2::new(level_x, prefix_rect.bottom()),
-                            ],
-                            Stroke::new(1.0_f32, line_color),
-                        );
+                    if ancestor_is_last {
+                        // That ancestor is the last child of its parent, so its trunk
+                        // ended at its own row; nothing continues below.
+                        continue;
                     }
-                }
-
-                let line_x = prefix_rect.right() - INDENT_WIDTH / 2.0;
-                if !params.is_last {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(line_x, prefix_rect.top()),
-                            Pos2::new(line_x, prefix_rect.bottom()),
+                    self.dots(
+                        ui,
+                        &[
+                            Pos2::new(trunk_x, prefix_rect.top()),
+                            Pos2::new(trunk_x, prefix_rect.bottom()),
                         ],
-                        Stroke::new(1.0_f32, line_color),
+                        line_color,
                     );
                 }
+
+                // The trunk of this row's level, stopping at the row's middle for the
+                // last child, then the axis-aligned stub into this row's box.
+                let line_x = prefix_rect.right() - INDENT_WIDTH / 2.0;
+                let bottom = if params.is_last {
+                    mid_y
+                } else {
+                    prefix_rect.bottom()
+                };
+                self.dots(
+                    ui,
+                    &[
+                        Pos2::new(line_x, prefix_rect.top()),
+                        Pos2::new(line_x, bottom),
+                    ],
+                    line_color,
+                );
+                self.dots(
+                    ui,
+                    &[
+                        Pos2::new(line_x, mid_y),
+                        Pos2::new(prefix_rect.right() + BOX_GAP, mid_y),
+                    ],
+                    line_color,
+                );
             } else if indent > 0.0 {
                 ui.add_space(indent);
             }
@@ -314,6 +340,14 @@ impl TreeView {
                     ui.painter().line_segment(
                         [Pos2::new(mid.x, mid.y - arm), Pos2::new(mid.x, mid.y + arm)],
                         Stroke::new(1.0_f32, params.theme.foreground()),
+                    );
+                }
+                if expanded {
+                    // The folder's trunk runs from its box down into the children level.
+                    self.dots(
+                        ui,
+                        &[Pos2::new(mid.x, mid.y), Pos2::new(mid.x, box_rect.bottom())],
+                        params.theme.border(),
                     );
                 }
                 if box_response.clicked() {
