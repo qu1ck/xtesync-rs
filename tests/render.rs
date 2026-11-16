@@ -68,7 +68,7 @@ fn rendered_text_frames(app: &mut App, frames: usize) -> String {
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    Vec2::new(1150.0, 720.0),
+                    Vec2::new(1150.0, 1080.0),
                 )),
                 ..Default::default()
             }
@@ -100,7 +100,7 @@ fn text_rects(app: &mut App, frames: usize) -> Vec<(egui::Rect, String, usize)> 
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    Vec2::new(1150.0, 720.0),
+                    Vec2::new(1150.0, 1080.0),
                 )),
                 ..Default::default()
             }
@@ -300,7 +300,7 @@ fn render(ctx: &egui::Context, app: &mut App, frames: usize) -> egui::FullOutput
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    Vec2::new(1150.0, 720.0),
+                    Vec2::new(1150.0, 1080.0),
                 )),
                 ..Default::default()
             }
@@ -738,11 +738,27 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
     let url = entry.cover_url().expect("cover link");
     let image =
         xtesync::covers::thumbnail(&xtesync::mock::cover_bytes(250, 350, 1)).expect("cover");
+    let mut short = book_html(
+        "Neuromancer",
+        "William Gibson",
+        "<p>Case is a console cowboy.</p>",
+    );
+    short.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/2.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    let url2 = short.cover_url().expect("cover link");
+    app.covers.insert(
+        &url2,
+        xtesync::covers::thumbnail(&xtesync::mock::cover_bytes(300, 420, 2)).expect("cover"),
+    );
     app.covers.insert(&url, image);
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
         url: "http://opds.local/shelf/1".to_string(),
-        books: vec![entry],
+        books: vec![entry, short],
         next: None,
         prev: None,
         total: None,
@@ -750,15 +766,16 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
     });
 
     let ctx = egui::Context::default();
-    let mut cover = None;
-    let mut checkbox = None;
+    let mut covers: Vec<egui::Rect> = Vec::new();
+    let mut boxes: Vec<egui::Rect> = Vec::new();
+    let mut rects: Vec<egui::Rect> = Vec::new();
     let mut texts: Vec<(egui::Rect, String, f32)> = Vec::new();
     for i in 0..2 {
         let input = if i == 0 {
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    Vec2::new(1150.0, 720.0),
+                    Vec2::new(1150.0, 1080.0),
                 )),
                 ..Default::default()
             }
@@ -766,17 +783,19 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             RawInput::default()
         };
         let out = ctx.run(input, |ctx| app.render(ctx));
-        cover = None;
-        checkbox = None;
+        covers.clear();
+        boxes.clear();
+        rects.clear();
         texts.clear();
         for c in &out.shapes {
             match &c.shape {
                 Shape::Rect(r) => {
+                    rects.push(r.rect);
                     if r.rect.size() == egui::Vec2::new(214.0, 300.0) {
-                        cover = Some(r.rect);
+                        covers.push(r.rect);
                     }
                     if r.rect.size() == egui::Vec2::new(14.0, 14.0) {
-                        checkbox = Some(r.rect);
+                        boxes.push(r.rect);
                     }
                 }
                 Shape::Text(t) => {
@@ -790,36 +809,46 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             }
         }
     }
-
-    let cover = cover.expect("the cover paints in the 214x300 slot");
-    let checkbox = checkbox.expect("the row tick box paints");
-    // The box sits left of the cover, vertically centered against it.
-    assert!(
-        checkbox.max.x <= cover.min.x,
-        "the box is in the left section"
-    );
-    let box_center = checkbox.center().y;
-    assert!(
-        box_center > cover.min.y && box_center < cover.max.y,
-        "the box center y={box_center} must sit inside the cover band {}..{}",
-        cover.min.y,
-        cover.max.y
-    );
-    // The download button is under the cover, inside its column.
-    let download = texts
+    assert_eq!(covers.len(), 2, "both rows paint the 214x300 cover");
+    assert_eq!(boxes.len(), 2, "both rows paint the tick box");
+    // The row frame spans the whole book pane; its right border is the target.
+    let row = rects
         .iter()
-        .find(|(_, t, _)| t == "Download")
-        .expect("Download button label");
-    assert!(
-        download.0.min.y >= cover.max.y,
-        "the button y={:?} must be below the cover bottom {:?}",
-        download.0.min.y,
-        cover.max.y
-    );
-    assert!(
-        download.0.center().x > cover.min.x && download.0.center().x < cover.max.x,
-        "the button is under the cover column"
-    );
+        .filter(|r| r.min.x >= 260.0 && r.max.x <= 850.0 && r.width() > 500.0 && r.height() < 500.0)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the book row frame");
+    for cover in &covers {
+        // The cover sticks to the row's right border, whatever the text length.
+        assert!(
+            cover.max.x >= row.max.x - 12.0,
+            "the cover must hug the right border: cover ends at {:?}, row at {:?}",
+            cover.max.x,
+            row.max.x
+        );
+        // The middle section grows to fill the gap between the box and the cover.
+        let tick = boxes
+            .iter()
+            .find(|b| {
+                b.max.x <= cover.min.x && b.center().y > cover.min.y && b.center().y < cover.max.y
+            })
+            .expect("the box centered against this cover");
+        let span = cover.min.x - tick.max.x;
+        assert!(
+            span > row.width() - 214.0 - 44.0,
+            "the middle section takes all the space between the box and the cover, span {span}"
+        );
+        // The download button is under the cover, inside its column.
+        let d = texts
+            .iter()
+            .find(|(r, t, _)| {
+                t == "Download" && r.min.y >= cover.max.y && r.center().x > cover.min.x
+            })
+            .expect("Download button label under this cover");
+        assert!(
+            d.0.center().x < cover.max.x,
+            "the button stays inside the cover column"
+        );
+    }
     // The title renders bigger than body text.
     let title = texts
         .iter()

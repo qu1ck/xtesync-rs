@@ -465,27 +465,28 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(6, 4))
                         .show(ui, |ui| {
                             // Three sections: checkbox at the left, title and full
-                            // description in the middle, cover with the download button
-                            // under it at the right.
+                            // description in the middle, which grows to absorb every
+                            // spare pixel, and the cover with the download button
+                            // under it, hugging the right border.
                             let cover_url = entry.cover_url();
                             let cover = cover_url.as_deref().and_then(|u| self.covers.get(u));
-                            let cover_w = cover
-                                .as_ref()
-                                .map(|c| c.size[0] as f32 + ui.spacing().item_spacing.x)
-                                .unwrap_or(0.0);
-                            let middle_w = (ui.available_width() - cover_w - 30.0).max(120.0);
+                            let cover_w = cover.as_ref().map(|c| c.size[0] as f32).unwrap_or(0.0);
+                            let cover_h = cover.as_ref().map(|c| c.size[1] as f32).unwrap_or(0.0);
+                            let box_w =
+                                ui.spacing().icon_width + ui.spacing().button_padding.x * 2.0;
+                            let gap = ui.spacing().item_spacing.x;
+                            let right = ui.max_rect().max.x;
+                            let cover_x = right - cover_w;
+                            let middle_w =
+                                (cover_x - ui.cursor().min.x - box_w - gap * 2.0).max(120.0);
                             let top = ui.cursor().min.y;
                             ui.horizontal(|ui| {
                                 if open.is_none() {
                                     let mut ticked = selected;
                                     // The box rides at the vertical middle of the cover slot;
                                     // rows without a cover keep the plain left position.
-                                    let slot_h =
-                                        cover.as_ref().map(|c| c.size[1] as f32).unwrap_or(0.0);
-                                    let box_w = ui.spacing().icon_width
-                                        + ui.spacing().button_padding.x * 2.0;
                                     let slot = ui.allocate_ui_with_layout(
-                                        egui::Vec2::new(box_w, slot_h),
+                                        egui::Vec2::new(box_w, cover_h),
                                         egui::Layout::centered_and_justified(
                                             egui::Direction::TopDown,
                                         ),
@@ -519,34 +520,57 @@ impl App {
                                         );
                                     },
                                 );
-                                ui.vertical_centered(|ui| {
-                                    if let (Some(u), Some(image)) = (cover_url.as_ref(), &cover) {
-                                        let tex = ui.ctx().load_texture(
-                                            u,
-                                            image.clone(),
-                                            egui::TextureOptions::LINEAR,
-                                        );
-                                        ui.add(egui::Image::from_texture(&tex).max_height(300.0));
-                                    }
-                                    if open.is_none() {
-                                        if Button::new("Download")
-                                            .size(ButtonSize::Small)
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            self.send(Cmd::DownloadBook(i));
-                                        }
-                                    } else if Button::new("Open")
+                                // The cover column is exactly as wide as the cover, so its
+                                // right edge lands on the row's right border.
+                                if let (Some(u), Some(image)) = (cover_url.as_ref(), &cover) {
+                                    // The cover column is pinned to the row's right border:
+                                    // its rect ends exactly at the frame's inner right edge.
+                                    ui.scope_builder(
+                                        egui::UiBuilder::new()
+                                            .id_salt(("cover", i))
+                                            .max_rect(egui::Rect::from_min_max(
+                                                egui::pos2(cover_x, top),
+                                                egui::pos2(right, top + cover_h + 34.0),
+                                            ))
+                                            .layout(egui::Layout::top_down(egui::Align::RIGHT)),
+                                        |ui| {
+                                            let tex = ui.ctx().load_texture(
+                                                u,
+                                                image.clone(),
+                                                egui::TextureOptions::LINEAR,
+                                            );
+                                            ui.add(egui::Image::from_texture(&tex));
+                                            if open.is_none() {
+                                                if Button::new("Download")
+                                                    .size(ButtonSize::Small)
+                                                    .show(ui)
+                                                    .clicked()
+                                                {
+                                                    self.send(Cmd::DownloadBook(i));
+                                                }
+                                            } else if Button::new("Open")
+                                                .size(ButtonSize::Small)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                self.send(Cmd::OpenFeed {
+                                                    url: open.clone().unwrap(),
+                                                    title: entry.title.clone(),
+                                                });
+                                            }
+                                        },
+                                    );
+                                } else if let Some(url) = open.clone()
+                                    && Button::new("Open")
                                         .size(ButtonSize::Small)
                                         .show(ui)
                                         .clicked()
-                                    {
-                                        self.send(Cmd::OpenFeed {
-                                            url: open.clone().unwrap(),
-                                            title: entry.title.clone(),
-                                        });
-                                    }
-                                });
+                                {
+                                    self.send(Cmd::OpenFeed {
+                                        url,
+                                        title: entry.title.clone(),
+                                    });
+                                }
                             });
                             // The cover slot is the row's bottom space; pad so the row
                             // keeps that height when the text column is shorter.

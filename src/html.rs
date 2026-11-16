@@ -191,17 +191,52 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i + 1..];
-        if let Some(j) = rest.find(';') {
-            let code = &rest[..j];
-            rest = &rest[j + 1..];
-            let decoded = entity_char(code);
-            out.push_str(&decoded);
-        } else {
-            out.push('&');
+        // The code is the leading entity characters; the closing semicolon is
+        // optional, so `&nbsp` decodes and `&nnbsp` stays literal.
+        match known_entity_len(rest) {
+            Some(n) => {
+                let code = &rest[..n];
+                rest = &rest[n..];
+                rest = rest.strip_prefix(';').unwrap_or(rest);
+                out.push_str(&entity_char(code));
+            }
+            None => out.push('&'),
         }
     }
     out.push_str(rest);
     out
+}
+
+/// Length of the entity reference at the start of `s` (`nbsp`, `#169`, `#x20`),
+/// when it is one Calibre-web emits; the closing semicolon is not required.
+fn known_entity_len(s: &str) -> Option<usize> {
+    const NAMES: [&str; 18] = [
+        "amp", "lt", "gt", "quot", "apos", "nbsp", "copy", "reg", "trade", "mdash", "ndash",
+        "hellip", "rsquo", "lsquo", "rdquo", "ldquo", "deg", "middot",
+    ];
+    if s.starts_with('#') {
+        let hex = s.starts_with("#x");
+        let digits = s[if hex { 2 } else { 1 }..]
+            .chars()
+            .take_while(|c| {
+                if hex {
+                    c.is_ascii_hexdigit()
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+            .count();
+        return if digits > 0 {
+            Some(if hex { 2 + digits } else { 1 + digits })
+        } else {
+            None
+        };
+    }
+    NAMES
+        .iter()
+        .filter(|n| s.starts_with(**n))
+        .map(|n| n.len())
+        .max()
 }
 
 fn entity_char(code: &str) -> String {

@@ -276,3 +276,17 @@ fn source_newlines_break_paragraphs() {
         "newlines between block tags do not create empty rows: {segs:?}"
     );
 }
+
+#[test]
+fn entities_without_semicolon_decode() {
+    // Calibre comments ship `&nbsp` and numeric entities with the semicolon missing.
+    assert_eq!(
+        strip_html("<p>A&nbspB&#169;C&#x41D</p>"),
+        "A B©C\u{41D}",
+        "nbsp, decimal and hex entities decode without the closing semicolon"
+    );
+    // An ampersand that does not start a known entity stays literal.
+    assert_eq!(strip_html("<p>R&amp;D &nnbsp &12</p>"), "R&D &nnbsp &12");
+    // The longest known name wins.
+    assert_eq!(strip_html("<p>x&mdashy</p>"), "x—y");
+}
