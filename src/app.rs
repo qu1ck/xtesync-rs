@@ -476,7 +476,21 @@ impl App {
                                 ui.spacing().icon_width + ui.spacing().button_padding.x * 2.0;
                             let gap = ui.spacing().item_spacing.x;
                             let right = ui.max_rect().max.x;
-                            let cover_x = right - cover_w;
+                            // The right section always fits the row's button, cover
+                            // present or not: width is the cover's or the label's.
+                            let label_font = egui::FontId::proportional(theme.typography.sm);
+                            let button_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    "Download".to_string(),
+                                    label_font,
+                                    egui::Color32::PLACEHOLDER,
+                                )
+                                .rect
+                                .width()
+                                + 24.0;
+                            let right_w = cover_w.max(button_w);
+                            let cover_x = right - right_w;
                             let middle_w =
                                 (cover_x - ui.cursor().min.x - box_w - gap * 2.0).max(120.0);
                             let top = ui.cursor().min.y;
@@ -520,57 +534,48 @@ impl App {
                                         );
                                     },
                                 );
-                                // The cover column is exactly as wide as the cover, so its
-                                // right edge lands on the row's right border.
-                                if let (Some(u), Some(image)) = (cover_url.as_ref(), &cover) {
-                                    // The cover column is pinned to the row's right border:
-                                    // its rect ends exactly at the frame's inner right edge.
-                                    ui.scope_builder(
-                                        egui::UiBuilder::new()
-                                            .id_salt(("cover", i))
-                                            .max_rect(egui::Rect::from_min_max(
-                                                egui::pos2(cover_x, top),
-                                                egui::pos2(right, top + cover_h + 34.0),
-                                            ))
-                                            .layout(egui::Layout::top_down(egui::Align::RIGHT)),
-                                        |ui| {
+                                // The right section is pinned to the row's right border:
+                                // its rect ends at the frame's inner right edge, wide
+                                // enough for the cover and the button.
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .id_salt(("cover", i))
+                                        .max_rect(egui::Rect::from_min_max(
+                                            egui::pos2(cover_x, top),
+                                            egui::pos2(right, top + cover_h + 34.0),
+                                        ))
+                                        .layout(egui::Layout::top_down(egui::Align::RIGHT)),
+                                    |ui| {
+                                        if let (Some(u), Some(image)) = (cover_url.as_ref(), &cover)
+                                        {
                                             let tex = ui.ctx().load_texture(
                                                 u,
                                                 image.clone(),
                                                 egui::TextureOptions::LINEAR,
                                             );
                                             ui.add(egui::Image::from_texture(&tex));
-                                            if open.is_none() {
-                                                if Button::new("Download")
-                                                    .size(ButtonSize::Small)
-                                                    .show(ui)
-                                                    .clicked()
-                                                {
-                                                    self.send(Cmd::DownloadBook(i));
-                                                }
-                                            } else if Button::new("Open")
+                                        }
+                                        if open.is_none() {
+                                            if Button::new("Download")
                                                 .size(ButtonSize::Small)
                                                 .show(ui)
                                                 .clicked()
                                             {
-                                                self.send(Cmd::OpenFeed {
-                                                    url: open.clone().unwrap(),
-                                                    title: entry.title.clone(),
-                                                });
+                                                self.send(Cmd::DownloadBook(i));
                                             }
-                                        },
-                                    );
-                                } else if let Some(url) = open.clone()
-                                    && Button::new("Open")
-                                        .size(ButtonSize::Small)
-                                        .show(ui)
-                                        .clicked()
-                                {
-                                    self.send(Cmd::OpenFeed {
-                                        url,
-                                        title: entry.title.clone(),
-                                    });
-                                }
+                                        } else if let Some(url) = open.clone()
+                                            && Button::new("Open")
+                                                .size(ButtonSize::Small)
+                                                .show(ui)
+                                                .clicked()
+                                        {
+                                            self.send(Cmd::OpenFeed {
+                                                url,
+                                                title: entry.title.clone(),
+                                            });
+                                        }
+                                    },
+                                );
                             });
                             // The cover slot is the row's bottom space; pad so the row
                             // keeps that height when the text column is shorter.

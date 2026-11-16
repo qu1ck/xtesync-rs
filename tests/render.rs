@@ -868,3 +868,91 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
     assert!(all.contains("spice"), "the last word is painted");
     assert!(all.contains("dunes"), "the bold segment is painted");
 }
+
+#[test]
+fn cover_less_row_still_shows_download_at_the_right_border() {
+    use egui::epaint::Shape;
+
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Fantasy".to_string(),
+        url: "http://opds.local/shelf/3".to_string(),
+        books: vec![book_html(
+            "The Hobbit",
+            "J. R. R. Tolkien",
+            "<p>A hobbit's journey.</p>",
+        )],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+
+    let ctx = egui::Context::default();
+    let mut rects: Vec<egui::Rect> = Vec::new();
+    let mut texts: Vec<(egui::Rect, String)> = Vec::new();
+    for i in 0..2 {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        rects.clear();
+        texts.clear();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Rect(r) => rects.push(r.rect),
+                Shape::Text(t) => texts.push((
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.text().to_string(),
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    let row = rects
+        .iter()
+        .filter(|r| r.min.x >= 260.0 && r.max.x <= 850.0 && r.width() > 500.0 && r.height() < 500.0)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the book row frame");
+    // No cover in the feed, so the row has no cover slot; the Download button is the
+    // only thing in the right section and must sit at the right border.
+    let download = texts
+        .iter()
+        .find(|(_, t)| t == "Download")
+        .expect("Download button on a cover-less row");
+    let frame = rects
+        .iter()
+        .find(|r| {
+            r.width() > 80.0
+                && r.width() < 90.0
+                && r.height() > 25.0
+                && r.height() < 40.0
+                && r.min.x > row.min.x + 400.0
+        })
+        .expect("the Download button frame in the right section");
+    assert!(
+        frame.max.x >= row.max.x - 8.0,
+        "the button frame hugs the row's right border, frame right {:?} vs row right {:?}",
+        frame.max.x,
+        row.max.x
+    );
+    assert!(
+        download.0.center().x > row.min.x + 400.0,
+        "the button is in the right section, not under the text"
+    );
+    // The row stays short: no phantom cover slot.
+    assert!(
+        row.height() < 100.0,
+        "cover-less rows are text height, got {}",
+        row.height()
+    );
+}
