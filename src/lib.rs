@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod html;
 pub mod mock;
 pub mod opds;
+pub mod tree;
 
 /// Debug logging on stderr: `RUST_LOG` wins if set, otherwise the xtesync crate logs
 /// at debug, so discovery sends, replies, and mock traffic are visible from a

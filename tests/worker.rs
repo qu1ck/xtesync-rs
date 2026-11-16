@@ -170,7 +170,7 @@ async fn upload_requires_the_book_to_be_downloaded_first() {
     }
 
     app.selected_books = vec![0];
-    app.send(Cmd::UploadBooks(vec![0]));
+    app.send(Cmd::UploadBooks(vec![0], "/Books".to_string()));
     match recv_non_cover(&mut rx_ev).await {
         Ev::Error(msg) => assert!(msg.contains("not downloaded yet"), "{msg}"),
         other => panic!("expected an error, got {other:?}"),
@@ -216,7 +216,7 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         "downloaded book is staged"
     );
 
-    app.send(Cmd::UploadBooks(vec![0]));
+    app.send(Cmd::UploadBooks(vec![0], "/Books".to_string()));
     match recv_non_cover(&mut rx_ev).await {
         Ev::Info(msg) => assert!(
             msg.contains("uploaded 1 books") && msg.contains("Dune.epub"),

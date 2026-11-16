@@ -149,6 +149,15 @@ fn three_panes_show_navigation_books_and_device() {
     });
     app.apply_event(Ev::DeviceStatus(status()));
     app.apply_event(Ev::DeviceFiles {
+        path: "/".to_string(),
+        files: vec![FileEntry {
+            name: "Books".to_string(),
+            size: 0,
+            is_directory: true,
+            is_epub: false,
+        }],
+    });
+    app.apply_event(Ev::DeviceFiles {
         path: "/Books".to_string(),
         files: vec![FileEntry {
             name: "Dune.epub".to_string(),
@@ -157,6 +166,8 @@ fn three_panes_show_navigation_books_and_device() {
             is_epub: true,
         }],
     });
+    // The folder is open, so the cached child listing renders under it.
+    app.tree = app.tree.clone().expand("/Books");
 
     let text = rendered_text(&mut app);
     assert!(
@@ -170,6 +181,7 @@ fn three_panes_show_navigation_books_and_device() {
         "second book row missing:\n{text}"
     );
     assert!(text.contains("X4"), "device model missing:\n{text}");
+    assert!(text.contains("Books"), "device folder missing:\n{text}");
     assert!(text.contains("Dune.epub"), "device file missing:\n{text}");
     assert!(text.contains("Search books"), "search box missing:\n{text}");
     assert!(
@@ -246,7 +258,7 @@ fn feed_events_replace_books_and_clear_selection() {
 }
 
 #[test]
-fn device_events_set_path_and_status_line() {
+fn device_events_cache_listings_and_queue_the_root_fetch() {
     let mut app = app();
     app.apply_event(Ev::DeviceFiles {
         path: "/Books".to_string(),
@@ -257,12 +269,16 @@ fn device_events_set_path_and_status_line() {
             is_epub: true,
         }],
     });
-    assert_eq!(app.device_path, "/Books");
+    assert_eq!(
+        app.device_tree.get("/Books").map(|f| f.len()),
+        Some(1),
+        "the listing is cached under its folder"
+    );
     assert_eq!(app.status_line, "1 items in /Books");
     app.apply_event(Ev::DeviceStatus(status()));
     assert_eq!(app.device_status.as_ref().expect("status").device, "X4");
-    assert!(app.busy, "a status event queues a folder listing");
-    assert_eq!(app.status_line, "DeviceList(\"/Books\")");
+    assert!(app.busy, "a status event queues the root listing");
+    assert_eq!(app.status_line, "DeviceList(\"/\")");
 }
 
 #[test]
@@ -289,6 +305,19 @@ fn text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
             && text.galley.text() == needle
         {
             Some(text.pos + text.galley.rect.size() / 2.0)
+        } else {
+            None
+        }
+    })
+}
+
+/// The anchor (top-left) and size of a painted label.
+fn text_pos(out: &egui::FullOutput, needle: &str) -> Option<(egui::Pos2, egui::Vec2)> {
+    out.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Text(text) = &clipped.shape
+            && text.galley.text() == needle
+        {
+            Some((text.pos, text.galley.rect.size()))
         } else {
             None
         }
@@ -794,7 +823,66 @@ fn upload_button_sends_every_ticked_book() {
         &mut app,
         text_center(&out, "Upload 2 selected books").expect("upload button painted"),
     );
-    assert_eq!(recv_cmd(&mut rx), Cmd::UploadBooks(vec![0, 2]));
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::UploadBooks(vec![0, 2], "/Books".to_string())
+    );
+}
+
+/// Seeds the device tree with the root listing containing the `Books` folder.
+fn device_root(app: &mut App) {
+    app.apply_event(Ev::DeviceFiles {
+        path: "/".to_string(),
+        files: vec![FileEntry {
+            name: "Books".to_string(),
+            size: 0,
+            is_directory: true,
+            is_epub: false,
+        }],
+    });
+}
+
+#[test]
+fn clicking_a_folder_row_sets_the_upload_destination() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    device_root(&mut app);
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Books").expect("folder row painted"),
+    );
+    assert_eq!(
+        app.device_path, "/Books",
+        "the clicked folder becomes the upload destination"
+    );
+}
+
+#[test]
+fn expand_box_click_fetches_the_folder_children() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    device_root(&mut app);
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let (pos, size) = text_pos(&out, "Books").expect("folder row painted");
+    // The +/- box occupies the 18px prefix column left of the row label, so its
+    // centre is 17px left of the label anchor, at row mid-height.
+    let box_center = egui::Pos2::new(pos.x - 17.0, pos.y + size.y / 2.0);
+    click(&ctx, &mut app, box_center);
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::DeviceList("/Books".to_string()),
+        "the +/- box asks the worker for the folder's children"
+    );
 }
 
 #[test]

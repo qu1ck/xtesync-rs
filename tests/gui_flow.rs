@@ -65,7 +65,7 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
         "device status: {}",
         app.status_line
     );
-    let names: Vec<String> = app.device_files.iter().map(|f| f.name.clone()).collect();
+    let names = names_in(&app, "/");
     // The device root folder shows the protected `Books` directory.
     assert_eq!(
         names,
@@ -89,7 +89,9 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
     );
     assert_eq!(app.feed_title, "Sci-Fi");
 
-    // The book row: download to staging, then upload to the device.
+    // A folder click in the tree sets the upload destination; the book row's
+    // download + upload buttons drive the same worker path as the UI.
+    app.device_path = "/Books".to_string();
     app.selected_books = vec![0];
     app.send(Cmd::DownloadBook(0));
     drain(&mut app, 10).await;
@@ -98,36 +100,32 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
         "download: {}",
         app.status_line
     );
-    app.send(Cmd::UploadBooks(vec![0]));
+    app.send(Cmd::UploadBooks(vec![0], app.device_path.clone()));
     drain(&mut app, 15).await;
     assert!(
-        app.status_line.starts_with("uploaded 1 books: Dune.epub"),
+        app.status_line
+            .starts_with("uploaded 1 books to /Books: Dune.epub"),
         "upload: {}",
         app.status_line
     );
 
     app.send(Cmd::DeviceList("/Books".to_string()));
     drain(&mut app, 10).await;
-    let names: Vec<String> = app.device_files.iter().map(|f| f.name.clone()).collect();
+    let names = names_in(&app, "/Books");
     assert_eq!(
         app.device_path, "/Books",
-        "listing moved to the upload folder"
+        "the tree folder stays the upload destination"
     );
     assert!(
         names.contains(&"Dune.epub".to_string()),
         "listing after upload: {names:?}"
     );
 
-    // The device pane's delete button, which refreshes the listing itself.
-    app.selected_file = Some(
-        names
-            .iter()
-            .position(|n| n == "Dune.epub")
-            .expect("Dune.epub listed"),
-    );
-    app.send(Cmd::DeviceDelete(app.selected_file.unwrap()));
+    // The device pane's delete button, which refetches the parent listing.
+    app.selected_file = Some("/Books/Dune.epub".to_string());
+    app.send(Cmd::DeviceDelete("/Books/Dune.epub".to_string()));
     drain(&mut app, 10).await;
-    let names: Vec<String> = app.device_files.iter().map(|f| f.name.clone()).collect();
+    let names = names_in(&app, "/Books");
     assert!(
         !names.contains(&"Dune.epub".to_string()),
         "listing after delete: {names:?}"
@@ -179,7 +177,7 @@ async fn discovered_device_lists_files_on_its_advertised_port() {
         "device status via the advertised port: {}",
         app.status_line
     );
-    let names: Vec<String> = app.device_files.iter().map(|f| f.name.clone()).collect();
+    let names = names_in(&app, "/");
     assert_eq!(
         names,
         ["Books"],
@@ -188,6 +186,13 @@ async fn discovered_device_lists_files_on_its_advertised_port() {
     );
 }
 
+/// Names in one cached folder listing of the device tree.
+fn names_in(app: &App, dir: &str) -> Vec<String> {
+    app.device_tree
+        .get(dir)
+        .map(|files| files.iter().map(|f| f.name.clone()).collect())
+        .unwrap_or_default()
+}
 /// One frame per `frames` calls: drain the event channel the way the UI does.
 async fn drain(app: &mut App, frames: usize) {
     for _ in 0..frames {

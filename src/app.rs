@@ -35,10 +35,11 @@ pub enum Cmd {
     CoversWanted(Vec<String>),
     RefreshDevice,
     DeviceList(String),
-    /// Upload every selected book; the worker downloads-then-uploads each.
-    UploadBooks(Vec<usize>),
-    DeviceDownload(usize),
-    DeviceDelete(usize),
+    /// Upload every selected book to `dest` (the folder picked in the tree).
+    UploadBooks(Vec<usize>, String),
+    /// Download / delete one device file by its full device path.
+    DeviceDownload(String),
+    DeviceDelete(String),
     /// Persist `cfg` to the config file and rebuild the OPDS client from it.
     ApplyConfig(Config),
 }
@@ -124,9 +125,16 @@ pub struct App {
     pub per_page: Option<usize>,
     pub query: String,
     pub device_status: Option<DeviceStatus>,
+    /// Upload destination: the folder last clicked in the tree, seeded from
+    /// `device.upload_dir`.
     pub device_path: String,
-    pub device_files: Vec<FileEntry>,
-    pub selected_file: Option<usize>,
+    /// Every folder listing fetched so far (device path -> children), so the tree can
+    /// show nested levels without re-listing.
+    pub device_tree: HashMap<String, Vec<FileEntry>>,
+    /// The device file selected for download/delete, by full device path.
+    pub selected_file: Option<String>,
+    /// The tree widget; its expand and selection state persists across frames.
+    pub tree: TreeView,
     pub status_line: String,
     pub busy: bool,
     /// Decoded cover thumbnails, LRU-evicted once the total pixel bytes exceed
@@ -145,6 +153,7 @@ pub struct App {
 
 impl App {
     pub fn new(tx: mpsc::Sender<Cmd>, rx: mpsc::Receiver<Ev>, cfg: Config) -> Self {
+        let upload_dir = cfg.device.upload_dir.clone();
         let mut app = Self {
             tx,
             rx,
@@ -168,9 +177,10 @@ impl App {
             books: Vec::new(),
             query: String::new(),
             device_status: None,
-            device_path: "/".to_string(),
-            device_files: Vec::new(),
+            device_path: upload_dir,
+            device_tree: HashMap::new(),
             selected_file: None,
+            tree: TreeView::new(),
             status_line: String::from("idle"),
             busy: false,
             pending: 0,
@@ -301,15 +311,13 @@ impl App {
                 );
                 self.device_status = Some(status);
                 self.busy = false;
-                // A successful status probe is the cue to show the current folder.
-                self.send(Cmd::DeviceList(self.device_path.clone()));
+                // A successful status probe is the cue to list the tree root.
+                self.send(Cmd::DeviceList("/".to_string()));
             }
             Ev::DeviceFiles { path, files } => {
-                self.device_path = path;
-                self.device_files = files;
-                self.selected_file = None;
-                self.status_line =
-                    format!("{} items in {}", self.device_files.len(), self.device_path);
+                let n = files.len();
+                self.device_tree.insert(path.clone(), files);
+                self.status_line = format!("{n} items in {path}");
                 self.busy = false;
             }
             Ev::Info(msg) => {
@@ -460,7 +468,10 @@ impl App {
                     .show(ui)
                     .clicked()
                 {
-                    self.send(Cmd::UploadBooks(self.selected_books.clone()));
+                    self.send(Cmd::UploadBooks(
+                        self.selected_books.clone(),
+                        self.device_path.clone(),
+                    ));
                 }
             });
         }
@@ -654,37 +665,50 @@ impl App {
                 ui.label("no device");
             }
         }
-        ui.label(format!("path: {}", self.device_path));
-        if Button::new("List current folder")
-            .size(ButtonSize::Small)
-            .show(ui)
-            .clicked()
-        {
-            self.send(Cmd::DeviceList(self.device_path.clone()));
-        }
+        ui.label(format!("upload destination: {}", self.device_path));
         let items: Vec<TreeItem> = self
-            .device_files
+            .device_tree
             .iter()
-            .map(|f| {
-                let path = format!("{}/{}", self.device_path, f.name);
-                if f.is_directory {
-                    TreeItem::folder(&f.name, &path)
-                } else {
-                    TreeItem::file(&f.name, &path)
-                }
+            .flat_map(|(dir, files)| {
+                files.iter().map(move |f| {
+                    let path = join_device_path(dir, &f.name);
+                    if f.is_directory {
+                        TreeItem::folder(&f.name, &path)
+                    } else {
+                        TreeItem::file(&f.name, &path)
+                    }
+                })
             })
             .collect();
-        let resp = TreeView::new()
-            .items(items)
-            .root_path(self.device_path.clone())
-            .show(ui);
+        self.tree = self.tree.clone().items(items);
+        let resp = self.tree.show(ui);
+        // The +/- box reports the folder it toggled; the worker fetches its children
+        // and the next frame paints them under it.
+        if let Some(t) = resp.toggled {
+            self.send(Cmd::DeviceList(t.to_string_lossy().to_string()));
+        }
+        // A folder row click sets the upload destination; a file row click is the
+        // download/delete target.
         if let Some(sel) = resp.selected {
-            let name = sel.to_string_lossy().to_string();
-            let idx = self
-                .device_files
+            let path = sel.to_string_lossy().to_string();
+            let is_dir = self
+                .device_tree
                 .iter()
-                .position(|f| format!("{}/{}", self.device_path, f.name) == name);
-            self.selected_file = idx;
+                .find_map(|(dir, files)| {
+                    files
+                        .iter()
+                        .find(|f| join_device_path(dir, &f.name) == path)
+                        .map(|f| f.is_directory)
+                })
+                .unwrap_or(false);
+            if is_dir {
+                self.device_path = path.clone();
+                self.selected_file = None;
+                self.status_line = format!("upload destination: {path}");
+            } else {
+                self.selected_file = Some(path.clone());
+                self.status_line = format!("selected: {path}");
+            }
         }
         let n = self.selected_books.len();
         // One row per action pair: the 300px panel clips a three-button row.
@@ -694,25 +718,28 @@ impl App {
             .clicked()
             && n > 0
         {
-            self.send(Cmd::UploadBooks(self.selected_books.clone()));
+            self.send(Cmd::UploadBooks(
+                self.selected_books.clone(),
+                self.device_path.clone(),
+            ));
         }
         ui.horizontal(|ui| {
             if Button::new("Download file")
                 .size(ButtonSize::Small)
                 .show(ui)
                 .clicked()
-                && let Some(i) = self.selected_file
+                && let Some(p) = self.selected_file.clone()
             {
-                self.send(Cmd::DeviceDownload(i));
+                self.send(Cmd::DeviceDownload(p));
             }
             if Button::new("Delete file")
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Small)
                 .show(ui)
                 .clicked()
-                && let Some(i) = self.selected_file
+                && let Some(p) = self.selected_file.clone()
             {
-                self.send(Cmd::DeviceDelete(i));
+                self.send(Cmd::DeviceDelete(p));
             }
         });
     }
@@ -919,8 +946,8 @@ impl eframe::App for App {
 #[derive(Default)]
 pub struct WorkerState {
     books: Vec<Entry>,
-    files: Vec<FileEntry>,
-    device_path: String,
+    /// Cached device folder listings (path -> children) for the tree.
+    listings: HashMap<String, Vec<FileEntry>>,
     client: Option<DeviceClient>,
 }
 
@@ -1047,6 +1074,15 @@ fn join_device_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// The folder a device path lives in: `/Books/a.epub` -> `/Books`, `/a.epub` -> `/`.
+fn parent_of(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        None | Some(0) => "/".to_string(),
+        Some(i) => trimmed[..i].to_string(),
+    }
+}
+
 async fn run(
     cfg: &mut Config,
     targets: &[SocketAddr],
@@ -1089,7 +1125,7 @@ async fn run(
                 Err(e) => Ev::Error(format!("download of {} failed: {e}", entry.title)),
             }
         }
-        Cmd::UploadBooks(idxs) => {
+        Cmd::UploadBooks(idxs, dest) => {
             let Some(client) = state.client.as_ref() else {
                 return Ev::Warn("no device resolved".to_string());
             };
@@ -1112,13 +1148,13 @@ async fn run(
                     fails.push(format!("{name} is not downloaded yet"));
                     continue;
                 }
-                match client.upload(&local, &cfg.device.upload_dir, true).await {
+                match client.upload(&local, &dest, true).await {
                     Ok(msg) => done.push(format!("{name} ({msg})")),
                     Err(e) => fails.push(format!("upload of {name} failed: {e}")),
                 }
             }
             match (done.len(), fails.len()) {
-                (n, 0) => Ev::Info(format!("uploaded {n} books: {}", done.join(", "))),
+                (n, 0) => Ev::Info(format!("uploaded {n} books to {dest}: {}", done.join(", "))),
                 (0, _) => Ev::Error(fails.join("; ")),
                 (n, f) => Ev::Warn(format!("{n} uploaded, {f} failed: {}", fails.join("; "))),
             }
@@ -1149,49 +1185,42 @@ async fn run(
             };
             match client.list(&path).await {
                 Ok(files) => {
-                    state.files = files.clone();
-                    state.device_path = path.clone();
+                    state.listings.insert(path.clone(), files.clone());
                     Ev::DeviceFiles { path, files }
                 }
                 Err(e) => Ev::Error(e.to_string()),
             }
         }
-        Cmd::DeviceDownload(i) => {
+        Cmd::DeviceDownload(path) => {
             let Some(client) = state.client.as_ref() else {
                 return Ev::Warn("no device resolved".to_string());
             };
-            let Some(f) = state.files.get(i) else {
-                return Ev::Warn(format!("no file at index {i}"));
-            };
-            if f.is_directory {
-                return Ev::Warn(format!("{} is a folder", f.name));
-            }
-            let path = join_device_path(&state.device_path, &f.name);
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
             match client.download(&path, &cfg.staging_dir()).await {
-                Ok(p) => Ev::Info(format!("downloaded {} -> {}", f.name, p.display())),
-                Err(e) => Ev::Error(format!("download of {} failed: {e}", f.name)),
+                Ok(p) => Ev::Info(format!("downloaded {name} -> {}", p.display())),
+                Err(e) => Ev::Error(format!("download of {name} failed: {e}")),
             }
         }
-        Cmd::DeviceDelete(i) => {
+        Cmd::DeviceDelete(path) => {
             let Some(client) = state.client.as_ref() else {
                 return Ev::Warn("no device resolved".to_string());
             };
-            let Some(f) = state.files.get(i) else {
-                return Ev::Warn(format!("no file at index {i}"));
-            };
-            let path = join_device_path(&state.device_path, &f.name);
-            match client.delete(&[path]).await {
-                Ok(()) => match client.list(&state.device_path).await {
-                    Ok(files) => {
-                        state.files = files.clone();
-                        Ev::DeviceFiles {
-                            path: state.device_path.clone(),
-                            files,
+            match client.delete(std::slice::from_ref(&path)).await {
+                Ok(()) => {
+                    // Refetch the parent so the tree shows the folder without the file.
+                    let parent = parent_of(&path);
+                    match client.list(&parent).await {
+                        Ok(files) => {
+                            state.listings.insert(parent.clone(), files.clone());
+                            Ev::DeviceFiles {
+                                path: parent,
+                                files,
+                            }
                         }
+                        Err(e) => Ev::Info(format!("deleted {path}; listing {parent} failed: {e}")),
                     }
-                    Err(e) => Ev::Error(e.to_string()),
-                },
-                Err(e) => Ev::Error(e.to_string()),
+                }
+                Err(e) => Ev::Error(format!("delete of {path} failed: {e}")),
             }
         }
         Cmd::ApplyConfig(new_cfg) => {
