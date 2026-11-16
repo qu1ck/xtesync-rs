@@ -16,6 +16,7 @@ use hyper_util::server::conn::auto::Builder;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::device::FileEntry;
@@ -615,6 +616,17 @@ async fn handle_opds(req: Request<Incoming>, cfg: MockOpdsConfig) -> Result<Resp
     }
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    // A cover request with `delay=N` answers N seconds late; tests use it to keep a
+    // download in flight while they cancel it.
+    if path.ends_with("/cover") {
+        let delay = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("delay="))
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(secs) = delay {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+    }
     let resp = route_opds(&cfg.root_path, &path, &query);
     Ok(resp)
 }

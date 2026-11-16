@@ -383,3 +383,88 @@ async fn settings_save_click_writes_the_config_file() {
     }
     assert!(found_info, "no 'settings saved' event");
 }
+
+#[tokio::test]
+async fn a_slow_cover_download_does_not_block_navigation() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let base = cfg.opds.base_url.clone();
+    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+
+    // The mock answers this cover 5 seconds late; the job runs on the pool.
+    let slow = format!("{base}/1/cover?delay=5");
+    tx_cmd
+        .send(Cmd::FetchCover { url: slow })
+        .await
+        .expect("slow cover");
+    tx_cmd.send(Cmd::LoadRoot).await.expect("load root");
+
+    let started = std::time::Instant::now();
+    let root = tokio::time::timeout(Duration::from_secs(2), recv_non_cover(&mut rx_ev))
+        .await
+        .expect("root feed must arrive while the cover is still downloading");
+    assert!(
+        matches!(root, Ev::Root { .. }),
+        "expected Root, got {root:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "navigation waited for the cover: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn navigating_away_cancels_an_unwanted_cover_job() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let base = cfg.opds.base_url.clone();
+    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+
+    let slow = format!("{base}/1/cover?delay=3");
+    tx_cmd
+        .send(Cmd::FetchCover { url: slow.clone() })
+        .await
+        .expect("slow");
+    // The feed moved on; book 1's cover is no longer wanted.
+    tx_cmd
+        .send(Cmd::CoversWanted(vec![]))
+        .await
+        .expect("unwanted");
+
+    // The mock would answer after 3 seconds; the aborted job must never report it.
+    let quiet = tokio::time::timeout(Duration::from_secs(4), rx_ev.recv()).await;
+    assert!(
+        quiet.is_err(),
+        "the cancelled job delivered {:?} after the feed moved away",
+        quiet.ok()
+    );
+
+    // A cover that is wanted again starts a fresh job.
+    let url = format!("{base}/2/cover");
+    tx_cmd
+        .send(Cmd::CoversWanted(vec![url.clone()]))
+        .await
+        .expect("wanted");
+    tx_cmd
+        .send(Cmd::FetchCover { url: url.clone() })
+        .await
+        .expect("fetch");
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx_ev.recv())
+        .await
+        .expect("wanted cover arrives")
+        .expect("event");
+    match ev {
+        Ev::Cover { url: u, image } => {
+            assert_eq!(u, url, "the wanted cover arrives");
+            assert_eq!(
+                image.size,
+                [179, 250],
+                "the cover scales to the default size"
+            );
+        }
+        other => panic!("expected the wanted cover, got {other:?}"),
+    }
+}

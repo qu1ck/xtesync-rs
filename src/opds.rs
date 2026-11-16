@@ -497,6 +497,7 @@ pub fn parse_opensearch_template(xml: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone)]
 pub struct OpdsClient {
     http: reqwest::Client,
     base_url: Url,

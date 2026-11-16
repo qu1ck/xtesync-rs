@@ -6,8 +6,10 @@
 
 use armas::prelude::*;
 use egui::{Context, SidePanel, Ui};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::covers::CoverCache;
@@ -28,6 +30,9 @@ pub enum Cmd {
     FetchCover {
         url: String,
     },
+    /// The cover URLs the visible feed needs now; in-flight jobs for any other URL are
+    /// cancelled, so navigating away drops stale downloads.
+    CoversWanted(Vec<String>),
     RefreshDevice,
     DeviceList(String),
     /// Upload every selected book; the worker downloads-then-uploads each.
@@ -61,7 +66,7 @@ pub enum Ev {
     Info(String),
     Warn(String),
     Error(String),
-    /// A cover arrived, decoded and scaled to `covers::MAX_COVER_HEIGHT`.
+    /// A cover arrived, decoded and scaled to the configured `cover_size`.
     Cover {
         url: String,
         image: std::sync::Arc<egui::ColorImage>,
@@ -177,10 +182,15 @@ impl App {
 
     /// Sends a command to the worker; the UI never blocks.
     pub fn send(&mut self, cmd: Cmd) {
+        // `CoversWanted` is a fire-and-forget announcement; the worker answers it with no
+        // event, so it must not count as a pending command.
+        if matches!(cmd, Cmd::CoversWanted(_)) {
+            let _ = self.tx.try_send(cmd);
+            return;
+        }
         self.busy = true;
         self.status_line = format!("{cmd:?}");
-        let tx = self.tx.clone();
-        if tx.try_send(cmd).is_ok() {
+        if self.tx.try_send(cmd).is_ok() {
             self.pending += 1;
         }
     }
@@ -254,16 +264,16 @@ impl App {
                 }
                 self.status_line = format!("{} books", self.books.len());
                 self.busy = false;
+                // Announce what the visible feed needs, so the worker cancels jobs for
+                // covers of the feed we just left, then queue the missing ones.
+                let all: Vec<String> = self.books.iter().filter_map(|e| e.cover_url()).collect();
+                self.send(Cmd::CoversWanted(all.clone()));
                 // Fetch every cover the feed advertises that is not cached and has not
                 // failed before; the rows paint them as they arrive.
-                let urls: Vec<String> = self
-                    .books
-                    .iter()
-                    .filter_map(|e| e.cover_url())
-                    .filter(|u| !self.covers.contains(u) && !self.covers.is_failed(u))
-                    .collect();
-                for url in urls {
-                    self.send(Cmd::FetchCover { url });
+                for url in all {
+                    if !self.covers.contains(&url) && !self.covers.is_failed(&url) {
+                        self.send(Cmd::FetchCover { url });
+                    }
                 }
             }
             Ev::Cover { url, image } => {
@@ -924,11 +934,58 @@ pub async fn worker(
         }
     };
     let mut state = WorkerState::default();
+    // Cover downloads run as jobs on the runtime's thread pool; the command loop never
+    // waits for them, so navigation stays responsive while thumbnails stream in.
+    let mut jobs: HashMap<String, JoinHandle<()>> = HashMap::new();
     while let Some(cmd) = rx.recv().await {
-        let ev = run(&mut cfg, &targets, &mut opds, &mut state, cmd).await;
-        if tx.send(ev).await.is_err() {
-            break;
+        match cmd {
+            Cmd::FetchCover { url } => {
+                if jobs.contains_key(&url) {
+                    continue;
+                }
+                let client = opds.clone();
+                let size = cfg.cover_size();
+                let tx = tx.clone();
+                let job_url = url.clone();
+                let handle = tokio::spawn(async move {
+                    let ev = cover_event(client, job_url, size).await;
+                    let _ = tx.send(ev).await;
+                });
+                jobs.insert(url, handle);
+            }
+            Cmd::CoversWanted(urls) => {
+                for (u, handle) in &jobs {
+                    if !urls.contains(u) {
+                        handle.abort();
+                    }
+                }
+                jobs.retain(|u, _| urls.contains(u));
+            }
+            cmd => {
+                let ev = run(&mut cfg, &targets, &mut opds, &mut state, cmd).await;
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
         }
+    }
+}
+
+/// One cover job: fetch the bytes, then decode and scale off the runtime's worker threads.
+async fn cover_event(client: OpdsClient, url: String, size: u32) -> Ev {
+    let Ok(u) = url::Url::parse(&url) else {
+        return Ev::NoCover { url };
+    };
+    match client.bytes(&u).await {
+        Ok(bytes) => {
+            let decoded =
+                tokio::task::spawn_blocking(move || crate::covers::thumbnail(&bytes, size)).await;
+            match decoded {
+                Ok(Ok(image)) => Ev::Cover { url, image },
+                _ => Ev::NoCover { url },
+            }
+        }
+        Err(_) => Ev::NoCover { url },
     }
 }
 
@@ -965,6 +1022,10 @@ async fn run(
     cmd: Cmd,
 ) -> Ev {
     match cmd {
+        // Cover jobs never reach `run`; the worker loop dispatches them to the pool.
+        Cmd::FetchCover { .. } | Cmd::CoversWanted(_) => {
+            Ev::Warn("cover jobs are dispatched by the worker loop".to_string())
+        }
         Cmd::LoadRoot => match opds.browse().await {
             Ok((nav, shelves)) => Ev::Root { nav, shelves },
             Err(e) => Ev::Error(e.to_string()),
@@ -993,18 +1054,6 @@ async fn run(
             match opds.download(&entry, &cfg.staging_dir()).await {
                 Ok(path) => Ev::Info(format!("downloaded {} -> {}", entry.title, path.display())),
                 Err(e) => Ev::Error(format!("download of {} failed: {e}", entry.title)),
-            }
-        }
-        Cmd::FetchCover { url } => {
-            let Some(u) = url::Url::parse(&url).ok() else {
-                return Ev::NoCover { url };
-            };
-            match opds.bytes(&u).await {
-                Ok(bytes) => match crate::covers::thumbnail(&bytes, cfg.cover_size()) {
-                    Ok(image) => Ev::Cover { url, image },
-                    Err(_) => Ev::NoCover { url },
-                },
-                Err(_) => Ev::NoCover { url },
             }
         }
         Cmd::UploadBooks(idxs) => {

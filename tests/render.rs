@@ -481,6 +481,17 @@ fn save_writes_the_config_file_even_without_a_worker() {
     );
 }
 
+/// The next command the UI sends, skipping cover announcements: the worker answers
+/// those with no event, so the command contract asserts the rest.
+fn recv_cmd(rx: &mut mpsc::Receiver<Cmd>) -> Cmd {
+    loop {
+        let cmd = rx.try_recv().expect("command");
+        if !matches!(cmd, Cmd::CoversWanted(_)) {
+            return cmd;
+        }
+    }
+}
+
 #[test]
 fn paging_buttons_follow_the_feed_links() {
     let (tx, mut rx) = mpsc::channel(16);
@@ -505,7 +516,7 @@ fn paging_buttons_follow_the_feed_links() {
         text_center(&out, "Older").expect("Older button painted"),
     );
     assert_eq!(app.page, 2, "Older advances the page counter");
-    match rx.try_recv().expect("page open") {
+    match recv_cmd(&mut rx) {
         Cmd::OpenFeed { url, title } => {
             assert_eq!(url, "http://opds.local/shelf/1?page=2");
             assert_eq!(title, "Sci-Fi");
@@ -530,7 +541,7 @@ fn paging_buttons_follow_the_feed_links() {
         text_center(&out2, "Newer").expect("Newer button painted"),
     );
     assert_eq!(app.page, 1, "Newer steps back one page");
-    match rx.try_recv().expect("prev open") {
+    match recv_cmd(&mut rx) {
         Cmd::OpenFeed { url, .. } => assert_eq!(url, "http://opds.local/shelf/1?page=1"),
         other => panic!("expected OpenFeed, got {other:?}"),
     }
@@ -570,7 +581,7 @@ fn clicking_a_breadcrumb_reopens_that_feed() {
         &mut app,
         text_center(&out, "Sci-Fi").expect("ancestor crumb painted"),
     );
-    match rx.try_recv().expect("crumb open") {
+    match recv_cmd(&mut rx) {
         Cmd::OpenFeed { url, title } => {
             assert_eq!(url, "http://opds.local/shelf/1");
             assert_eq!(title, "Sci-Fi");
@@ -612,7 +623,7 @@ fn upload_button_sends_every_ticked_book() {
         &mut app,
         text_center(&out, "Upload 2 selected books").expect("upload button painted"),
     );
-    assert_eq!(rx.try_recv().expect("upload"), Cmd::UploadBooks(vec![0, 2]));
+    assert_eq!(recv_cmd(&mut rx), Cmd::UploadBooks(vec![0, 2]));
 }
 
 #[test]
@@ -650,7 +661,7 @@ fn nav_link_clicks_replace_the_breadcrumb_trail() {
         &mut app,
         text_center(&out, "All books").expect("nav entry painted"),
     );
-    match rx.try_recv().expect("nav open") {
+    match recv_cmd(&mut rx) {
         Cmd::OpenFeed { url, title } => {
             assert_eq!(url, "http://opds.local/books");
             assert_eq!(title, "All books");
