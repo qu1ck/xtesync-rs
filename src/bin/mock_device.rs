@@ -56,19 +56,12 @@ async fn main() -> Result<()> {
         (xtesync::mock::mock_bind(), xtesync::mock::mock_bind())
     };
 
-    let dev = start_mock_device(
-        root.clone(),
-        &hostname,
-        ws_port,
-        show_hidden,
-        http_bind,
-        udp_bind,
-    )
-    .await?;
+    let dev = start_mock_device(root.clone(), &hostname, show_hidden, http_bind, udp_bind).await?;
     println!(
-        "mock device http={} udp={} hostname={hostname} ws_port={ws_port} root={}",
+        "mock device http={} udp={} hostname={hostname} ws_port={} root={}",
         dev.http_addr,
         dev.udp_addr,
+        dev.ws_port,
         root.display()
     );
     std::future::pending::<()>().await;

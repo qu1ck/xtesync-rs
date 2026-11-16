@@ -105,7 +105,6 @@ async fn smoke() -> Result<()> {
     let dev = start_mock_device(
         root.clone(),
         "smokex4",
-        81,
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
@@ -120,7 +119,7 @@ async fn smoke() -> Result<()> {
         "discovered {} at {} (ws_port {}), http {}",
         device.hostname, device.ip, device.ws_port, dev.http_addr
     );
-    if device.hostname != "smokex4" || device.ws_port != 81 {
+    if device.hostname != "smokex4" || device.ws_port != dev.http_addr.port() {
         bail!("unexpected discovery reply: {device:?}");
     }
 

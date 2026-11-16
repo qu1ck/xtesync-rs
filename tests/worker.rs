@@ -52,7 +52,6 @@ async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
     let dev = start_mock_device(
         tmp.path().to_path_buf(),
         "mockx4",
-        81,
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),

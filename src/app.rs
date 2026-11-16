@@ -1125,16 +1125,21 @@ async fn run(
         }
         Cmd::RefreshDevice => {
             match resolve_device(cfg, targets, std::time::Duration::from_millis(1500)).await {
-                Ok(r) => match DeviceClient::new(&r.host) {
-                    Ok(client) => {
-                        state.client = Some(client);
-                        match state.client.as_ref().unwrap().status().await {
-                            Ok(s) => Ev::DeviceStatus(s),
-                            Err(e) => Ev::Error(format!("{} status failed: {e}", r.host)),
+                Ok(r) => {
+                    // The device's web server listens on the advertised ws_port, not
+                    // the default HTTP port.
+                    let base = format!("{}:{}", r.host, r.ws_port);
+                    match DeviceClient::new(&base) {
+                        Ok(client) => {
+                            state.client = Some(client);
+                            match state.client.as_ref().unwrap().status().await {
+                                Ok(s) => Ev::DeviceStatus(s),
+                                Err(e) => Ev::Error(format!("{base} status failed: {e}")),
+                            }
                         }
+                        Err(e) => Ev::Error(e.to_string()),
                     }
-                    Err(e) => Ev::Error(e.to_string()),
-                },
+                }
                 Err(e) => Ev::Error(e.to_string()),
             }
         }

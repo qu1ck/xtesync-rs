@@ -133,13 +133,25 @@ pub async fn resolve_device(
         });
     }
     if !cfg.device.manual_host.trim().is_empty() {
-        tracing::debug!(
-            "discovery: nothing answered, using device.manual_host {}",
-            cfg.device.manual_host.trim()
-        );
+        let mh = cfg.device.manual_host.trim();
+        // manual_host carries its own port when it is host:port ("192.168.1.10:8100",
+        // "crosspoint.local:8080"); the device default is 81. A value with several
+        // colons is an IPv6 address without a port.
+        let (host, ws_port) = match mh.rsplit_once(':') {
+            Some((h, p))
+                if !h.is_empty()
+                    && !h.contains(':')
+                    && !p.is_empty()
+                    && p.parse::<u16>().is_ok() =>
+            {
+                (h.to_string(), p.parse::<u16>().expect("port checked"))
+            }
+            _ => (mh.to_string(), 81),
+        };
+        tracing::debug!("discovery: nothing answered, using device.manual_host {host}:{ws_port}");
         return Ok(Resolved {
-            host: cfg.device.manual_host.trim().to_string(),
-            ws_port: 81,
+            host,
+            ws_port,
             via: Via::Manual,
         });
     }

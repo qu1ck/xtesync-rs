@@ -21,7 +21,6 @@ async fn mock_device() -> (TempDir, DeviceClient) {
     let dev = start_mock_device(
         root,
         "mockx4",
-        81,
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),

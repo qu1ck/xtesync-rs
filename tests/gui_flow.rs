@@ -21,7 +21,6 @@ async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
     let dev = start_mock_device(
         tmp.path().to_path_buf(),
         "mockx4",
-        81,
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
@@ -136,6 +135,55 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
     assert_eq!(
         app.pending, 0,
         "every command got its event: {}",
+        app.status_line
+    );
+}
+
+#[tokio::test]
+async fn discovered_device_lists_files_on_its_advertised_port() {
+    let tmp = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("Books")).expect("Books");
+    std::fs::write(tmp.path().join("Books/Existing.epub"), b"PKexisting").expect("Existing");
+    let dev = start_mock_device(
+        tmp.path().to_path_buf(),
+        "mockx4",
+        false,
+        xtesync::mock::mock_bind(),
+        xtesync::mock::mock_bind(),
+    )
+    .await
+    .expect("mock device");
+    // Discovery finds the mock; manual_host stays empty so the client must use the
+    // port the discovery reply advertises, the mock's bound HTTP port.
+    // The worker needs a usable OPDS config; the device side stays discovery-only
+    // (manual_host empty), so the client must use the advertised port.
+    let srv = start_mock_opds(MockOpdsConfig {
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+        root_path: "/api/v1/opds".to_string(),
+    })
+    .await
+    .expect("mock opds");
+    let mut cfg = Config::default();
+    cfg.opds.base_url = format!("http://{}/api/v1/opds", srv.addr);
+    cfg.opds.username = "mockuser".to_string();
+    cfg.opds.password = "mockpass".to_string();
+    let targets = vec![SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
+    let (tx_cmd, rx_cmd) = mpsc::channel(32);
+    let (tx_ev, rx_ev) = mpsc::channel(32);
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    let mut app = App::new(tx_cmd, rx_ev, cfg);
+    drain(&mut app, 20).await;
+    assert!(
+        app.device_status.is_some(),
+        "device status via the advertised port: {}",
+        app.status_line
+    );
+    let names: Vec<String> = app.device_files.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(
+        names,
+        ["Books"],
+        "root listing via the discovered port: {}",
         app.status_line
     );
 }

@@ -49,10 +49,11 @@ pub fn mock_bind() -> SocketAddr {
 
 /// Starts a mock device whose SD card lives in `root`. `http_addr` and `udp_addr`
 /// are the real bind addresses; a zero port means the OS picks an ephemeral one.
+/// The discovery reply advertises the bound HTTP port, as a real device advertises
+/// the port its web server listens on.
 pub async fn start_mock_device(
     root: PathBuf,
     hostname: &str,
-    ws_port: u16,
     show_hidden: bool,
     http_addr: SocketAddr,
     udp_addr: SocketAddr,
@@ -66,6 +67,7 @@ pub async fn start_mock_device(
         .context("binding mock device UDP to {udp_addr}")?;
     let udp_addr = udp.local_addr().context("mock device UDP addr")?;
 
+    let ws_port = http_addr.port();
     let st = DeviceState {
         root,
         hostname: hostname.to_string(),

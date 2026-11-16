@@ -21,7 +21,6 @@ async fn hello_reply_yields_hostname_and_websocket_port() {
     let dev = start_mock_device(
         tmp.path().to_path_buf(),
         "mockx4",
-        81,
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
@@ -34,7 +33,11 @@ async fn hello_reply_yields_hostname_and_websocket_port() {
         .expect("discover");
     assert_eq!(found.len(), 1, "exactly one mock device should answer");
     assert_eq!(found[0].hostname, "mockx4");
-    assert_eq!(found[0].ws_port, 81);
+    assert_eq!(
+        found[0].ws_port,
+        dev.http_addr.port(),
+        "the reply advertises the mock's bound HTTP port"
+    );
     assert_eq!(
         found[0].ip,
         "127.0.0.1".parse::<std::net::IpAddr>().expect("loopback")
@@ -57,7 +60,6 @@ async fn discovered_device_beats_manual_host() {
     let dev = start_mock_device(
         tmp.path().to_path_buf(),
         "mockx4",
-        81,
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
@@ -72,7 +74,7 @@ async fn discovered_device_beats_manual_host() {
         .expect("resolve");
     assert_eq!(r.via, Via::Discovery);
     assert_eq!(r.host, "127.0.0.1");
-    assert_eq!(r.ws_port, 81);
+    assert_eq!(r.ws_port, dev.http_addr.port());
 }
 
 #[tokio::test]
@@ -97,6 +99,19 @@ async fn resolve_fails_without_device_or_manual_host() {
         .await
         .expect_err("must fail");
     assert!(err.to_string().contains("manual_host"), "{err}");
+}
+
+#[tokio::test]
+async fn manual_host_with_port_is_used_verbatim() {
+    let mut cfg = Config::default();
+    cfg.device.manual_host = "crosspoint.local:8080".to_string();
+    let targets = [SocketAddr::from(([127, 0, 0, 1], 59999))];
+    let r = resolve_device(&cfg, &targets, Duration::from_millis(200))
+        .await
+        .expect("resolve");
+    assert_eq!(r.via, Via::Manual);
+    assert_eq!(r.host, "crosspoint.local");
+    assert_eq!(r.ws_port, 8080);
 }
 
 #[tokio::test]
