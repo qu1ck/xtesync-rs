@@ -259,6 +259,10 @@ impl TreeView {
         let show_lines = self.show_lines && params.depth > 0;
 
         ui.horizontal(|ui| {
+            // Prefix cell, +/- box cell and the row rect sit flush: the box centre is
+            // the trunk column of every child level, and the name starts 2px right of
+            // the box's right edge.
+            ui.spacing_mut().item_spacing.x = 0.0;
             // Tree lines prefix: one dotted trunk column per indent cell, each column
             // centred exactly under the parent folder's +/- box.
             if show_lines {
@@ -322,7 +326,9 @@ impl TreeView {
                     Vec2::new(BOX_SIZE + BOX_GAP, self.item_height),
                     Sense::click(),
                 );
-                let box_rect = box_rect.shrink(BOX_GAP);
+                // 14 px box inside the 18 px cell: the cell centre is the trunk column,
+                // so the box sits centred over the line above its children.
+                let box_rect = box_rect.shrink(2.0);
                 let expanded = self.is_expanded(&params.item.path);
                 ui.painter().rect_stroke(
                     box_rect,
@@ -383,7 +389,7 @@ impl TreeView {
                 params.theme.foreground()
             };
 
-            let x = rect.left() + ITEM_PADDING_X;
+            let x = rect.left() + 2.0;
             ui.painter().text(
                 Pos2::new(x, rect.center().y),
                 Align2::LEFT_CENTER,
@@ -406,12 +412,13 @@ impl TreeView {
             .items
             .iter()
             .filter(|item| {
-                let item_parent = item.path.parent();
-                match (parent, item_parent) {
-                    (None, Some(p)) => p == root,
-                    (Some(expected), Some(actual)) => actual == expected.as_path(),
-                    _ => false,
+                // The top level is the root node alone; its children paint one indent
+                // in, under the root row's +/- box.
+                if parent.is_none() {
+                    return item.path == root;
                 }
+                let expected = parent.expect("level has a parent");
+                item.path.parent() == Some(expected.as_path())
             })
             .cloned()
             .collect();

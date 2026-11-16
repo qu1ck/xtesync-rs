@@ -218,11 +218,18 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
 
     app.send(Cmd::UploadBooks(vec![0], "/Books".to_string()));
     match recv_non_cover(&mut rx_ev).await {
-        Ev::Info(msg) => assert!(
-            msg.contains("uploaded 1 books") && msg.contains("Dune.epub"),
-            "{msg}"
-        ),
-        other => panic!("expected Info, got {other:?}"),
+        Ev::Uploaded { dest, files, msg } => {
+            assert_eq!(dest, "/Books", "the destination is refetched");
+            assert!(
+                msg.contains("uploaded 1 books") && msg.contains("Dune.epub"),
+                "{msg}"
+            );
+            assert!(
+                files.iter().any(|f| f.name == "Dune.epub"),
+                "the refetched listing shows the upload: {files:?}"
+            );
+        }
+        other => panic!("expected Uploaded, got {other:?}"),
     }
     let uploaded =
         std::fs::read(tmp.path().join("Books/Dune.epub").to_str().unwrap()).expect("uploaded file");

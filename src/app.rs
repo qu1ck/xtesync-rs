@@ -67,6 +67,13 @@ pub enum Ev {
         path: String,
         files: Vec<FileEntry>,
     },
+    /// An upload batch finished; the refetched destination listing travels with it, so
+    /// an expanded destination folder repaints with the new books.
+    Uploaded {
+        dest: String,
+        files: Vec<FileEntry>,
+        msg: String,
+    },
     Info(String),
     Warn(String),
     Error(String),
@@ -193,7 +200,7 @@ impl App {
             device_path: upload_dir,
             device_tree: HashMap::new(),
             selected_file: None,
-            tree: TreeView::new(),
+            tree: TreeView::new().expand("/"),
             status_line: String::from("idle"),
             busy: false,
             pending: 0,
@@ -331,6 +338,12 @@ impl App {
                 let n = files.len();
                 self.device_tree.insert(path.clone(), files);
                 self.status_line = format!("{n} items in {path}");
+                self.busy = false;
+            }
+            Ev::Uploaded { dest, files, msg } => {
+                self.device_tree.insert(dest, files);
+                self.status_line = msg.clone();
+                self.toasts.toast(msg);
                 self.busy = false;
             }
             Ev::Info(msg) => {
@@ -679,20 +692,19 @@ impl App {
             }
         }
         ui.label(format!("upload destination: {}", self.device_path));
-        let items: Vec<TreeItem> = self
-            .device_tree
-            .iter()
-            .flat_map(|(dir, files)| {
-                files.iter().map(move |f| {
-                    let path = join_device_path(dir, &f.name);
-                    if f.is_directory {
-                        TreeItem::folder(&f.name, &path)
-                    } else {
-                        TreeItem::file(&f.name, &path)
-                    }
-                })
+        // The device root is a row of its own: clicking it sets the upload destination
+        // to `/`, and its +/- box fetches the root listing.
+        let mut items: Vec<TreeItem> = vec![TreeItem::folder("/", "/")];
+        items.extend(self.device_tree.iter().flat_map(|(dir, files)| {
+            files.iter().map(move |f| {
+                let path = join_device_path(dir, &f.name);
+                if f.is_directory {
+                    TreeItem::folder(&f.name, &path)
+                } else {
+                    TreeItem::file(&f.name, &path)
+                }
             })
-            .collect();
+        }));
         self.tree = self.tree.clone().items(items);
         let resp = self.tree.show(ui);
         // The +/- box reports the folder it toggled; the worker fetches its children
@@ -700,27 +712,31 @@ impl App {
         if let Some(t) = resp.toggled {
             self.send(Cmd::DeviceList(t.to_string_lossy().to_string()));
         }
-        // A folder row click sets the upload destination; a file row click is the
-        // download/delete target.
+        // A folder row click sets the upload destination. A file row click selects it
+        // as the download/delete target and moves the destination to its parent, so an
+        // upload lands next to it.
         if let Some(sel) = resp.selected {
             let path = sel.to_string_lossy().to_string();
-            let is_dir = self
-                .device_tree
-                .iter()
-                .find_map(|(dir, files)| {
-                    files
-                        .iter()
-                        .find(|f| join_device_path(dir, &f.name) == path)
-                        .map(|f| f.is_directory)
-                })
-                .unwrap_or(false);
+            let is_dir = path == "/"
+                || self
+                    .device_tree
+                    .iter()
+                    .find_map(|(dir, files)| {
+                        files
+                            .iter()
+                            .find(|f| join_device_path(dir, &f.name) == path)
+                            .map(|f| f.is_directory)
+                    })
+                    .unwrap_or(false);
             if is_dir {
                 self.device_path = path.clone();
                 self.selected_file = None;
                 self.status_line = format!("upload destination: {path}");
             } else {
+                let parent = parent_of(&path);
                 self.selected_file = Some(path.clone());
-                self.status_line = format!("selected: {path}");
+                self.device_path = parent.clone();
+                self.status_line = format!("selected: {path}, uploads to {parent}");
             }
         }
         let n = self.selected_books.len();
@@ -1250,10 +1266,21 @@ async fn run(
                     Err(e) => fails.push(format!("upload of {name} failed: {e}")),
                 }
             }
-            match (done.len(), fails.len()) {
-                (n, 0) => Ev::Info(format!("uploaded {n} books to {dest}: {}", done.join(", "))),
-                (0, _) => Ev::Error(fails.join("; ")),
-                (n, f) => Ev::Warn(format!("{n} uploaded, {f} failed: {}", fails.join("; "))),
+            let msg = match (done.len(), fails.len()) {
+                (n, 0) => format!("uploaded {n} books to {dest}: {}", done.join(", ")),
+                (0, _) => fails.join("; "),
+                (n, f) => format!("{n} uploaded, {f} failed: {}", fails.join("; ")),
+            };
+            if done.is_empty() {
+                return Ev::Error(msg);
+            }
+            // Refetch the destination so an expanded folder repaints with the uploads.
+            match client.list(&dest).await {
+                Ok(files) => {
+                    state.listings.insert(dest.clone(), files.clone());
+                    Ev::Uploaded { dest, files, msg }
+                }
+                Err(e) => Ev::Warn(format!("{msg}; listing {dest} failed: {e}")),
             }
         }
         Cmd::RefreshDevice => {

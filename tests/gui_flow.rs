@@ -109,8 +109,7 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
         app.status_line
     );
 
-    app.send(Cmd::DeviceList("/Books".to_string()));
-    drain(&mut app, 10).await;
+    // No extra DeviceList: the upload event carries the refetched destination listing.
     let names = names_in(&app, "/Books");
     assert_eq!(
         app.device_path, "/Books",
@@ -118,7 +117,7 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
     );
     assert!(
         names.contains(&"Dune.epub".to_string()),
-        "listing after upload: {names:?}"
+        "the upload refetched /Books: {names:?}"
     );
 
     // The device pane's delete button, which refetches the parent listing.
