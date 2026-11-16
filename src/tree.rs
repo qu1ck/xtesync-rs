@@ -61,7 +61,6 @@ struct ShowLevelParams<'a> {
     parent: Option<&'a PathBuf>,
     width: f32,
     depth: usize,
-    levels_last: &'a mut Vec<bool>,
     selected: &'a mut Option<PathBuf>,
     toggled: &'a mut Option<PathBuf>,
     theme: &'a Theme,
@@ -72,7 +71,6 @@ struct ShowItemParams<'a> {
     width: f32,
     depth: usize,
     is_last: bool,
-    levels_last: &'a [bool],
     selected: &'a mut Option<PathBuf>,
     toggled: &'a mut Option<PathBuf>,
     theme: &'a Theme,
@@ -191,12 +189,10 @@ impl TreeView {
                 .id_salt("tree_view_scroll")
                 .show(ui, |ui| {
                     ui.add_space(theme.spacing.xs);
-                    let mut levels_last = Vec::new();
                     let params = ShowLevelParams {
                         parent: None,
                         width,
                         depth: 0,
-                        levels_last: &mut levels_last,
                         selected: &mut selected_this_frame,
                         toggled: &mut toggled_this_frame,
                         theme: &theme,
@@ -226,7 +222,6 @@ impl TreeView {
                 width: params.width,
                 depth: params.depth,
                 is_last,
-                levels_last: params.levels_last,
                 selected: params.selected,
                 toggled: params.toggled,
                 theme: params.theme,
@@ -236,18 +231,15 @@ impl TreeView {
 
             if is_expanded {
                 let path = item.path.clone();
-                params.levels_last.push(is_last);
                 let nested_params = ShowLevelParams {
                     parent: Some(&path),
                     width: params.width,
                     depth: params.depth + 1,
-                    levels_last: params.levels_last,
                     selected: params.selected,
                     toggled: params.toggled,
                     theme: params.theme,
                 };
                 self.show_level(ui, nested_params);
-                params.levels_last.pop();
             }
         }
     }
@@ -272,16 +264,14 @@ impl TreeView {
                 let line_color = params.theme.muted_foreground();
                 let mid_y = prefix_rect.center().y;
 
+                // Every row painted in the recursion sits inside every one of its
+                // ancestors' subtrees, so all the trunk columns of its prefix are
+                // drawn; an ancestor's `is_last` flag is irrelevant here and must not
+                // stop the line. (That flag only ended the trunk at the ancestor's own
+                // row, below.)
                 for level in 0..params.depth {
                     let trunk_x =
                         prefix_rect.left() + level as f32 * INDENT_WIDTH + INDENT_WIDTH / 2.0;
-                    let ancestor_is_last =
-                        level < params.levels_last.len() && params.levels_last[level];
-                    if ancestor_is_last {
-                        // That ancestor is the last child of its parent, so its trunk
-                        // ended at its own row; nothing continues below.
-                        continue;
-                    }
                     self.dots(
                         ui,
                         &[

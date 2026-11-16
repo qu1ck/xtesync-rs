@@ -843,6 +843,24 @@ fn device_root(app: &mut App) {
     });
 }
 
+fn dev_dir(name: &str) -> FileEntry {
+    FileEntry {
+        name: name.to_string(),
+        size: 0,
+        is_directory: true,
+        is_epub: false,
+    }
+}
+
+fn dev_file(name: &str) -> FileEntry {
+    FileEntry {
+        name: name.to_string(),
+        size: 1,
+        is_directory: false,
+        is_epub: true,
+    }
+}
+
 #[test]
 fn clicking_a_folder_row_sets_the_upload_destination() {
     let (tx, mut rx) = mpsc::channel(16);
