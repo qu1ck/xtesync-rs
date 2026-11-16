@@ -29,7 +29,13 @@ pub fn html_segments(html: &str) -> Vec<Seg> {
     let mut italic = false;
     let mut link: Option<String> = None;
     let mut text = String::new();
-    let mut rest = html;
+    // Style state saved at every opening tag and restored by the matching closing tag,
+    // so nested <b>/<i>/style="…" unwind in order.
+    let mut stack: Vec<(bool, bool, Option<String>)> = Vec::new();
+    // Calibre-web XML-escapes the HTML inside <summary>, so decode entities first:
+    // &lt;p&gt; becomes a real tag the tokenizer can see.
+    let decoded = decode_entities(html);
+    let mut rest = decoded.as_str();
 
     /// Flushes the accumulated characters as one run.
     macro_rules! flush {
@@ -41,6 +47,30 @@ pub fn html_segments(html: &str) -> Vec<Seg> {
                     italic,
                     link: link.clone(),
                 }));
+            }
+        };
+    }
+
+    /// Restores the styles saved by the opening tag.
+    macro_rules! restore {
+        () => {
+            if let Some((b, i, l)) = stack.pop() {
+                bold = b;
+                italic = i;
+                link = l;
+            }
+        };
+    }
+
+    /// Appends decoded characters; newlines in the source HTML are paragraph breaks.
+    macro_rules! push_text {
+        ($chunk:expr) => {
+            for (i, part) in $chunk.split('\n').enumerate() {
+                if i > 0 {
+                    flush!();
+                    push_break(&mut segs);
+                }
+                text.push_str(part);
             }
         };
     }
@@ -62,6 +92,9 @@ pub fn html_segments(html: &str) -> Vec<Seg> {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        if !closing {
+            stack.push((bold, italic, link.clone()));
+        }
         match (closing, name.as_str()) {
             (false, "b") | (false, "strong") => {
                 flush!();
@@ -69,7 +102,7 @@ pub fn html_segments(html: &str) -> Vec<Seg> {
             }
             (true, "b") | (true, "strong") => {
                 flush!();
-                bold = false;
+                restore!();
             }
             (false, "i") | (false, "em") => {
                 flush!();
@@ -77,41 +110,57 @@ pub fn html_segments(html: &str) -> Vec<Seg> {
             }
             (true, "i") | (true, "em") => {
                 flush!();
-                italic = false;
+                restore!();
             }
-            (_, "br") | (_, "p") | (_, "div") | (_, "ul") | (_, "ol") | (false, "li") => {
+            (_, "br") => {
+                flush!();
+                push_break(&mut segs);
+            }
+            (false, "p") | (false, "div") | (false, "ul") | (false, "ol") | (false, "li") => {
                 flush!();
                 push_break(&mut segs);
                 if name == "li" {
                     text.push('•');
                     text.push(' ');
                 }
+                apply_style(tag, &mut bold, &mut italic);
             }
-            (true, "li") => flush!(),
+            (true, "p") | (true, "div") | (true, "ul") | (true, "ol") | (true, "li") => {
+                flush!();
+                push_break(&mut segs);
+                restore!();
+            }
             (false, "a") => {
                 flush!();
                 link = href_of(tag);
             }
             (true, "a") => {
                 flush!();
-                link = None;
+                restore!();
             }
             (false, "h1") | (false, "h2") | (false, "h3") => {
                 flush!();
                 push_break(&mut segs);
                 bold = true;
             }
-            (true, "h1") | (true, "h2") | (true, "h3") => bold = false,
+            (true, "h1") | (true, "h2") | (true, "h3") => {
+                flush!();
+                restore!();
+            }
             (_, "script") | (_, "style") => {
                 // Contents of these tags are not book text; skip up to the closing tag.
                 if let Some(end) = rest.find(&format!("</{name}>")) {
                     rest = &rest[end + name.len() + 3..];
                 }
             }
-            _ => {}
+            _ => {
+                if closing {
+                    restore!();
+                }
+            }
         }
     }
-    text.push_str(&decode_entities(rest));
+    push_text!(&decode_entities(rest));
     flush!();
     segs
 }
@@ -195,6 +244,27 @@ fn push_break(segs: &mut Vec<Seg>) {
     }
 }
 
+/// Reads `font-weight: bold` / `font-style: italic` from a tag's `style="…"` attribute;
+/// Calibre comments use inline styles on <p>/<div> for bold italics.
+fn apply_style(tag: &str, bold: &mut bool, italic: &mut bool) {
+    let (_, after) = match tag.split_once("style=\"") {
+        Some(pair) => pair,
+        None => return,
+    };
+    let style = after.split('"').next().unwrap_or("");
+    let compact: String = style
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.contains("font-weight:bold") {
+        *bold = true;
+    }
+    if compact.contains("font-style:italic") {
+        *italic = true;
+    }
+}
+
 /// `href="..."` from an `<a>` start tag; None when absent or empty.
 fn href_of(tag: &str) -> Option<String> {
     let (_, after) = tag.split_once("href=\"")?;
@@ -208,7 +278,7 @@ fn href_of(tag: &str) -> Option<String> {
 /// Paints the segments: paragraphs flow as labelled runs, links are egui hyperlinks.
 pub fn render_segments(ui: &mut Ui, segs: &[Seg]) {
     for para in paragraphs(segs) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for run in para {
                 if run.text.is_empty() {
                     continue;

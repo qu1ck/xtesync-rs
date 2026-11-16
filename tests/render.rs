@@ -91,6 +91,37 @@ fn rendered_text(app: &mut App) -> String {
     rendered_text_frames(app, 1)
 }
 
+/// Every painted text shape with its rect, for layout assertions.
+fn text_rects(app: &mut App, frames: usize) -> Vec<(egui::Rect, String, usize)> {
+    let ctx = egui::Context::default();
+    let mut out = None;
+    for i in 0..frames {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 720.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        out = Some(ctx.run(input, |ctx| app.render(ctx)));
+    }
+    let mut v = Vec::new();
+    for c in &out.expect("frames rendered").shapes {
+        if let egui::epaint::Shape::Text(t) = &c.shape {
+            v.push((
+                t.galley.rect,
+                t.galley.text().to_string(),
+                t.galley.rows.len(),
+            ));
+        }
+    }
+    v
+}
+
 #[test]
 fn three_panes_show_navigation_books_and_device() {
     let mut app = app();
@@ -616,4 +647,72 @@ fn html_summaries_render_as_text_without_tags() {
         "markup must be rendered as formatting, not painted as tags:\n{text}"
     );
     assert!(text.contains("Frank Herbert"), "row label missing:\n{text}");
+}
+
+#[test]
+fn long_summary_wraps_within_the_center_panel() {
+    let long = "&lt;p&gt;After Suzy&apos;s sexy shenanigans at the student house party, we both knew it would only be a matter of time before she repeated the experience.&lt;/p&gt;&lt;p&gt;What I wasn&apos;t expecting was for it to happen with my ex-army buddies.&lt;/p&gt;";
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Free use".to_string(),
+        url: "http://opds.local/catalog?magicShelfId=2".to_string(),
+        books: vec![book_html("Party", "Anon", long)],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let painted = text_rects(&mut app, 2);
+    // The center panel runs from x=260 to x=850 on a 1150px screen.
+    let words = ["shenanigans", "repeated", "expect"];
+    let summary: Vec<(egui::Rect, String, usize)> = painted
+        .into_iter()
+        .filter(|(_, t, _)| words.iter().any(|w| t.contains(w)))
+        .collect();
+    let lines: usize = summary.iter().map(|(_, _, r)| r).sum();
+    assert!(
+        lines >= 2,
+        "a long summary must wrap onto several lines inside the panel: {summary:?}"
+    );
+    for (r, _, _) in &summary {
+        assert!(
+            r.max.x <= 850.0,
+            "wrapped row runs past the panel edge: x={}",
+            r.max.x
+        );
+    }
+    for w in words {
+        assert!(
+            summary.iter().any(|(_, t, _)| t.contains(w)),
+            "word {w} lost from the wrapped summary"
+        );
+    }
+}
+
+#[test]
+fn escaped_markup_paints_words_not_tags() {
+    // The Free-use shelf shape: every tag escaped inside <summary>.
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Free use".to_string(),
+        url: "http://opds.local/catalog?magicShelfId=2".to_string(),
+        books: vec![book_html(
+            "Party",
+            "Anon",
+            "&lt;p&gt;After Suzy&apos;s &lt;b&gt;party&lt;/b&gt;, &lt;p&gt;the &lt;em&gt;end&lt;/em&gt;.&lt;/p&gt;",
+        )],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let text = rendered_text(&mut app);
+    assert!(
+        text.contains("After Suzy's") && text.contains("party") && text.contains("end"),
+        "escaped summary must paint its words:\n{text}"
+    );
+    assert!(
+        !text.contains("<p>") && !text.contains("</b>") && !text.contains("&lt;"),
+        "no markup survives as painted text:\n{text}"
+    );
 }

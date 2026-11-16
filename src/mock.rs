@@ -689,7 +689,7 @@ pub const BOOKS: &[Book] = &[
         title: "The Hobbit",
         author: "J. R. R. Tolkien",
         shelves: &[3],
-        summary: "<p>Entropy &amp; <b>ruin</b>, &#8212; a &copy; note.</p>",
+        summary: "<p>Entropy & <b>ruin</b>, — a © note.</p>",
     },
 ];
 
@@ -909,7 +909,7 @@ fn book_entry(root: &str, book: &Book) -> String {
         id = book.id,
         title = escape(book.title),
         author = escape(book.author),
-        summary = book.summary,
+        summary = escape(book.summary),
         min = book.id % 9 + 1,
         root = root,
     )

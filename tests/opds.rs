@@ -72,8 +72,8 @@ async fn shelves_are_listed_and_a_shelf_feed_lists_books() {
     );
     assert_eq!(
         shelf.entries[0].summary,
-        "<p>A <b>desert</b> planet with <em>dunes</em> and <i>spice</i>.</p>",
-        "Calibre HTML summaries keep their markup for the renderer: {shelf:?}"
+        "&lt;p&gt;A &lt;b&gt;desert&lt;/b&gt; planet with &lt;em&gt;dunes&lt;/em&gt; and &lt;i&gt;spice&lt;/i&gt;.&lt;/p&gt;",
+        "the XML-escaped HTML Calibre stores is captured verbatim for the renderer: {shelf:?}"
     );
 }
 

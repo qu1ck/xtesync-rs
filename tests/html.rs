@@ -166,3 +166,113 @@ fn strip_removes_every_tag() {
     assert_eq!(strip_html(html), "A desert planet with dunes.");
     assert!(!strip_html(html).contains('<'), "tags stripped");
 }
+
+#[test]
+fn xml_escaped_html_becomes_paragraphs_and_styles() {
+    // The shape Calibre-web really sends: every tag entity-escaped inside <summary>.
+    let html = "&lt;p&gt;After Suzy&apos;s party, &lt;b&gt;free-use&lt;/b&gt; &lt;br&gt;&lt;p&gt;the &lt;em&gt;end&lt;/em&gt;.  &lt;/p&gt;";
+    let segs = html_segments(html);
+    assert_eq!(
+        paragraphs(&segs),
+        vec![
+            vec![
+                "After Suzy's party, ".to_string(),
+                "free-use".to_string(),
+                " ".to_string()
+            ],
+            vec!["the ".to_string(), "end".to_string(), ".  ".to_string()],
+        ],
+        "escaped tags become real paragraph/style breaks: {segs:?}"
+    );
+    let bold = segs
+        .iter()
+        .filter_map(|s| match s {
+            Seg::Text(r) if r.bold => Some(r.text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        bold,
+        ["free-use"],
+        "the bold run is the escaped <b> content"
+    );
+    assert!(
+        !strip_html(html).contains('<'),
+        "no tag survives as text: {}",
+        strip_html(html)
+    );
+}
+
+#[test]
+fn double_escaped_tags_stay_literal_text() {
+    // &amp;lt;p&amp;gt; decodes once to the literal text "<p>", which is not a tag.
+    let segs = html_segments("&amp;lt;p&amp;gt;plain");
+    assert_eq!(texts(&segs), ["<p>plain"], "{segs:?}");
+}
+
+#[test]
+fn inline_styles_set_bold_and_italic() {
+    // Calibre stores comment formatting as inline styles on block tags.
+    let html = "&lt;p style=&quot;font-style: italic; font-weight: bold&quot;&gt;Suzy&apos;s Queue&lt;/p&gt;&lt;p&gt;plain&lt;/p&gt;";
+    let segs = html_segments(html);
+    assert_eq!(
+        paragraphs(&segs),
+        vec![vec!["Suzy's Queue".to_string()], vec!["plain".to_string()]],
+        "{segs:?}"
+    );
+    let first = segs
+        .iter()
+        .find_map(|s| match s {
+            Seg::Text(r) => Some(r),
+            _ => None,
+        })
+        .expect("a text run");
+    assert!(
+        first.bold && first.italic,
+        "the styled paragraph is bold italic: {first:?}"
+    );
+    let plain = segs
+        .iter()
+        .find_map(|s| match s {
+            Seg::Text(r) if r.text == "plain" => Some(r),
+            _ => None,
+        })
+        .expect("the plain paragraph");
+    assert!(
+        !plain.bold && !plain.italic,
+        "the closing tag resets the styles: {plain:?}"
+    );
+}
+
+#[test]
+fn nested_styles_unwind_in_order() {
+    let segs = html_segments("<b>bold <i>bold italic</i> bold</b> plain");
+    let styled: Vec<(String, bool, bool)> = segs
+        .iter()
+        .filter_map(|s| match s {
+            Seg::Text(r) => Some((r.text.clone(), r.bold, r.italic)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        styled,
+        vec![
+            ("bold ".to_string(), true, false),
+            ("bold italic".to_string(), true, true),
+            (" bold".to_string(), true, false),
+            (" plain".to_string(), false, false),
+        ],
+        "{styled:?}"
+    );
+}
+
+#[test]
+fn source_newlines_break_paragraphs() {
+    let segs =
+        html_segments("&lt;div&gt;\n&lt;p&gt;one&lt;/p&gt;\n&lt;p&gt;two&lt;/p&gt;\n&lt;/div&gt;");
+    assert_eq!(
+        paragraphs(&segs),
+        vec![vec!["one".to_string()], vec!["two".to_string()]],
+        "newlines between block tags do not create empty rows: {segs:?}"
+    );
+}
