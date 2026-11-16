@@ -404,11 +404,13 @@ impl App {
             if idx == 0 {
                 self.crumbs.clear();
                 self.page = 1;
+                self.first_next = None;
                 self.send(Cmd::LoadRoot);
             } else {
                 let c = crumbs[idx - 1].clone();
                 self.crumbs.truncate(idx);
                 self.page = 1;
+                self.first_next = None;
                 self.send(Cmd::OpenFeed {
                     url: c.url.clone(),
                     title: c.title.clone(),
@@ -603,6 +605,8 @@ impl App {
                                                 .show(ui)
                                                 .clicked()
                                         {
+                                            self.page = 1;
+                                            self.first_next = None;
                                             self.send(Cmd::OpenFeed {
                                                 url,
                                                 title: entry.title.clone(),

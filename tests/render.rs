@@ -559,6 +559,91 @@ fn pagination_is_hidden_when_the_feed_has_one_page() {
     );
 }
 
+fn author_entry(name: &str) -> Entry {
+    Entry {
+        id: format!("urn:author:{name}"),
+        title: name.to_string(),
+        author: String::new(),
+        updated: "2024-01-01T00:00:00Z".to_string(),
+        summary: format!("{name} bibliography"),
+        links: vec![Link {
+            rel: "subsection".to_string(),
+            href: format!("http://opds.local/catalog?author={name}"),
+            mime: "application/atom+xml;profile=opds-catalog;kind=acquisition".to_string(),
+            title: String::new(),
+        }],
+        num_entries: None,
+    }
+}
+
+#[test]
+fn author_feed_pagination_uses_the_author_links() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
+    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    app.apply_event(Ev::Feed {
+        title: "Authors".to_string(),
+        url: "http://opds.local/authors?page=1&size=50".to_string(),
+        books: vec![author_entry("Frank Herbert"), author_entry("Andy Weir")],
+        next: Some("http://opds.local/authors?page=2&size=50".to_string()),
+        prev: None,
+        total: Some(6200),
+        per_page: Some(50),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Open").expect("Open button painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/catalog?author=Frank Herbert");
+            assert_eq!(title, "Frank Herbert");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    app.apply_event(Ev::Feed {
+        title: "Frank Herbert".to_string(),
+        url: "http://opds.local/catalog?author=Frank Herbert&page=1&size=50".to_string(),
+        books: vec![
+            book("Dune", "Frank Herbert"),
+            book("The Host", "Frank Herbert"),
+        ],
+        next: Some("http://opds.local/catalog?author=Frank Herbert&page=2&size=50".to_string()),
+        prev: None,
+        total: Some(60),
+        per_page: Some(2),
+    });
+    assert_eq!(
+        app.first_next.as_ref().map(|(u, p)| (u.as_str(), *p)),
+        Some((
+            "http://opds.local/catalog?author=Frank Herbert&page=2&size=50",
+            2
+        )),
+        "the author feed replaces the authors-list template"
+    );
+    let out2 = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out2, "3").expect("page 3 painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(
+                url, "http://opds.local/catalog?author=Frank%20Herbert&page=3&size=50",
+                "page 3 opens the author's books, not page 3 of the authors list"
+            );
+            assert_eq!(title, "Frank Herbert");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+}
+
 #[test]
 fn clicking_a_breadcrumb_reopens_that_feed() {
     let (tx, mut rx) = mpsc::channel(16);
