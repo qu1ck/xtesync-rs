@@ -16,6 +16,7 @@ use crate::covers::CoverCache;
 use crate::device::{DeviceClient, DeviceStatus, FileEntry};
 use crate::discovery::resolve_device;
 use crate::opds::{Entry, Nav, OpdsClient, Shelf};
+use crate::tree::{TreeItem, TreeView};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
