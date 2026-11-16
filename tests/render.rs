@@ -1205,6 +1205,10 @@ fn trunk_stops_at_the_last_child_row() {
         .map(|d| d.y)
         .collect();
     assert!(
+        !in_y.is_empty(),
+        "Alpha's trunk is missing at its last child"
+    );
+    assert!(
         in_y.iter().all(|d| *d <= y_mid + 1.0),
         "Alpha's trunk runs past y.epub: {in_y:?}"
     );
@@ -1229,6 +1233,10 @@ fn trunk_stops_at_the_last_child_row() {
         .filter(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0)
         .map(|d| d.y)
         .collect();
+    assert!(
+        !in_z.is_empty(),
+        "the root trunk is missing in the last row band"
+    );
     assert!(
         in_z.iter().all(|d| *d <= z_mid + 1.0),
         "the root trunk runs past the last row: {in_z:?}"
