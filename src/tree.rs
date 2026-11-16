@@ -20,6 +20,11 @@ const INDENT_WIDTH: f32 = BOX_SIZE + BOX_GAP;
 /// their names line up with folder names.
 const BOX_SIZE: f32 = 14.0;
 const BOX_GAP: f32 = 4.0;
+/// A trunk column's state in a row's prefix: no dots, dots down to the row's
+/// middle (the trunk ends here), dots down to the row's bottom.
+const LINE_NONE: u8 = 0;
+const LINE_STOP: u8 = 1;
+const LINE_FULL: u8 = 2;
 
 /// A tree view item (file or folder).
 #[derive(Debug, Clone, PartialEq)]
@@ -61,9 +66,8 @@ struct ShowLevelParams<'a> {
     parent: Option<&'a PathBuf>,
     width: f32,
     depth: usize,
-    /// True when this row sits in the all-last-children chain from the root, i.e. it
-    /// is the last row of every ancestor folder that is itself a last child.
-    tail: bool,
+    /// One state per prefix column of a row at this level, `LINE_*` above.
+    flags: Vec<u8>,
     selected: &'a mut Option<PathBuf>,
     toggled: &'a mut Option<PathBuf>,
     theme: &'a Theme,
@@ -73,8 +77,7 @@ struct ShowItemParams<'a> {
     item: &'a TreeItem,
     width: f32,
     depth: usize,
-    is_last: bool,
-    tail: bool,
+    flags: Vec<u8>,
     selected: &'a mut Option<PathBuf>,
     toggled: &'a mut Option<PathBuf>,
     theme: &'a Theme,
@@ -197,7 +200,7 @@ impl TreeView {
                         parent: None,
                         width,
                         depth: 0,
-                        tail: true,
+                        flags: Vec::new(),
                         selected: &mut selected_this_frame,
                         toggled: &mut toggled_this_frame,
                         theme: &theme,
@@ -222,12 +225,17 @@ impl TreeView {
             let is_expanded = item.is_directory && self.is_expanded(&item.path);
             let is_last = i == count - 1;
 
+            // A row's flags: the inherited state of every ancestor column, plus the
+            // state of its parent's column for this row - `LINE_STOP` when this row
+            // is the last child (the parent's trunk ends at its middle), `LINE_FULL`
+            // when it is not.
+            let mut row_flags = params.flags.clone();
+            row_flags.push(if is_last { LINE_STOP } else { LINE_FULL });
             let show_item_params = ShowItemParams {
                 item: &item,
                 width: params.width,
                 depth: params.depth,
-                is_last,
-                tail: params.tail,
+                flags: row_flags.clone(),
                 selected: params.selected,
                 toggled: params.toggled,
                 theme: params.theme,
@@ -237,14 +245,25 @@ impl TreeView {
 
             if is_expanded {
                 let path = item.path.clone();
-                // A child stays in the all-last-children chain only if its parent was
-                // in it and the child is the last child; that chain is where the
-                // trunks of the last-child folders end.
+                // The states of the ancestor columns (indices 0..depth-1) carry
+                // down: a column that ended at this row's middle draws nothing
+                // below, a running column keeps running. This row's own column
+                // (index depth, the parent's trunk) is re-pushed per child.
+                let child_flags: Vec<u8> = row_flags[..params.depth]
+                    .iter()
+                    .map(|state| {
+                        if *state == LINE_FULL {
+                            LINE_FULL
+                        } else {
+                            LINE_NONE
+                        }
+                    })
+                    .collect();
                 let nested_params = ShowLevelParams {
                     parent: Some(&path),
                     width: params.width,
                     depth: params.depth + 1,
-                    tail: params.tail && is_last,
+                    flags: child_flags,
                     selected: params.selected,
                     toggled: params.toggled,
                     theme: params.theme,
@@ -274,15 +293,18 @@ impl TreeView {
                 let line_color = params.theme.muted_foreground();
                 let mid_y = prefix_rect.center().y;
 
-                let is_open = params.item.is_directory && self.is_expanded(&params.item.path);
-                // A trunk column ends at this row's middle when the row is the last
-                // row of that folder's subtree: a last child that is not expanded,
-                // where `tail` marks the ancestors that are themselves last children.
+                // One segment per prefix column: `LINE_NONE` skips the column (its
+                // trunk ended at an ancestor row above), `LINE_STOP` draws the trunk
+                // down to this row's middle (this row is that column's last child),
+                // `LINE_FULL` draws it through the row.
                 for level in 0..params.depth {
+                    let state = params.flags[level];
+                    if state == LINE_NONE {
+                        continue;
+                    }
                     let trunk_x =
                         prefix_rect.left() + level as f32 * INDENT_WIDTH + INDENT_WIDTH / 2.0;
-                    let last_here = params.is_last && (level == params.depth - 1 || params.tail);
-                    let bottom = if last_here && !is_open {
+                    let bottom = if state == LINE_STOP {
                         mid_y
                     } else {
                         prefix_rect.bottom()
@@ -295,33 +317,18 @@ impl TreeView {
                         ],
                         line_color,
                     );
+                    if level == params.depth - 1 {
+                        // Stub from this row's trunk to its own box.
+                        self.dots(
+                            ui,
+                            &[
+                                Pos2::new(trunk_x, mid_y),
+                                Pos2::new(prefix_rect.right() + BOX_GAP, mid_y),
+                            ],
+                            line_color,
+                        );
+                    }
                 }
-
-                // The trunk of this row's level, stopping at the row's middle for the
-                // last child that is not expanded, then the axis-aligned stub into
-                // this row's box.
-                let line_x = prefix_rect.right() - INDENT_WIDTH / 2.0;
-                let bottom = if params.is_last && !is_open {
-                    mid_y
-                } else {
-                    prefix_rect.bottom()
-                };
-                self.dots(
-                    ui,
-                    &[
-                        Pos2::new(line_x, prefix_rect.top()),
-                        Pos2::new(line_x, bottom),
-                    ],
-                    line_color,
-                );
-                self.dots(
-                    ui,
-                    &[
-                        Pos2::new(line_x, mid_y),
-                        Pos2::new(prefix_rect.right() + BOX_GAP, mid_y),
-                    ],
-                    line_color,
-                );
             } else if indent > 0.0 {
                 ui.add_space(indent);
             }

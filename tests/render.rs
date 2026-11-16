@@ -1115,10 +1115,11 @@ fn trunk_columns_survive_their_last_child_rows() {
         })
         .collect();
 
-    // The root's trunk is the only column at its level, so `is_last` was true for it:
-    // the line must still run through every descendant row.
+    // The root's trunk runs through Alpha's subtree (Alpha is not the root's last
+    // child), ends at Beta - the root's last immediate child - and draws nothing
+    // below it.
     let root_trunk = root.x - 11.0;
-    for name in ["Alpha", "x.epub", "y.epub", "Beta", "z.epub"] {
+    for name in ["Alpha", "x.epub", "y.epub"] {
         let (p, s) = text_pos(&out, name).expect("{name} row painted");
         let mid = p.y + s.y / 2.0;
         assert!(
@@ -1127,6 +1128,17 @@ fn trunk_columns_survive_their_last_child_rows() {
             "the root trunk is missing in the {name} row band"
         );
     }
+    let (beta, bs) = text_pos(&out, "Beta").expect("Beta row painted");
+    let beta_mid = beta.y + bs.y / 2.0;
+    let in_beta: Vec<f32> = dots
+        .iter()
+        .filter(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - beta_mid).abs() < 12.0)
+        .map(|d| d.y)
+        .collect();
+    assert!(
+        in_beta.iter().all(|d| *d <= beta_mid + 1.0),
+        "the root trunk runs past Beta: {in_beta:?}"
+    );
 
     // Each expanded folder's trunk reaches its last child row, and the child rows
     // carry both columns: the root trunk and their own parent's.
@@ -1149,6 +1161,12 @@ fn trunk_columns_survive_their_last_child_rows() {
         dots.iter()
             .any(|d| (d.x - beta_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0),
         "the Beta trunk is missing in the z.epub row band"
+    );
+    assert!(
+        !dots
+            .iter()
+            .any(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0),
+        "the root trunk is drawn below its last child in the z.epub row band"
     );
 }
 
@@ -1213,8 +1231,9 @@ fn trunk_stops_at_the_last_child_row() {
         "Alpha's trunk runs past y.epub: {in_y:?}"
     );
 
-    // The root trunk keeps running through Beta's non-last children.
-    for name in ["p.epub", "q.epub"] {
+    // The root trunk runs full through Alpha's subtree, ends at Beta - the root's
+    // last immediate child - and draws nothing in Beta's children's bands.
+    for name in ["Alpha", "x.epub", "y.epub"] {
         let (p, s) = text_pos(&out, name).expect("{name} row painted");
         let mid = p.y + s.y / 2.0;
         assert!(
@@ -1224,22 +1243,46 @@ fn trunk_stops_at_the_last_child_row() {
             "the root trunk stops early in the {name} row band"
         );
     }
-
-    // ... and ends at z.epub, the last row of the root's subtree.
+    let (beta, bs) = text_pos(&out, "Beta").expect("Beta row painted");
+    let beta_mid = beta.y + bs.y / 2.0;
+    let in_beta: Vec<f32> = dots
+        .iter()
+        .filter(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - beta_mid).abs() < 12.0)
+        .map(|d| d.y)
+        .collect();
+    assert!(
+        !in_beta.is_empty(),
+        "the root trunk is missing in the Beta row band"
+    );
+    assert!(
+        in_beta.iter().all(|d| *d <= beta_mid + 1.0),
+        "the root trunk runs past Beta: {in_beta:?}"
+    );
+    for name in ["p.epub", "q.epub", "z.epub"] {
+        let (p, s) = text_pos(&out, name).expect("{name} row painted");
+        let mid = p.y + s.y / 2.0;
+        assert!(
+            !dots
+                .iter()
+                .any(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - mid).abs() < 12.0),
+            "the root trunk is drawn below its last child in the {name} row band"
+        );
+    }
+    // Beta's own trunk reaches its last child, z.epub, and ends there.
+    let beta_trunk = beta.x - 11.0;
     let (z, zs) = text_pos(&out, "z.epub").expect("z.epub row painted");
     let z_mid = z.y + zs.y / 2.0;
     let in_z: Vec<f32> = dots
         .iter()
-        .filter(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0)
+        .filter(|d| (d.x - beta_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0)
         .map(|d| d.y)
         .collect();
     assert!(
         !in_z.is_empty(),
-        "the root trunk is missing in the last row band"
     );
     assert!(
         in_z.iter().all(|d| *d <= z_mid + 1.0),
-        "the root trunk runs past the last row: {in_z:?}"
+        "the Beta trunk runs past z.epub: {in_z:?}"
     );
 }
 
