@@ -1063,6 +1063,48 @@ fn tree_trunks_center_under_their_parent_boxes() {
         (gap - 4.0).abs() < 0.6,
         "the +/- box and the folder name are {gap}px apart"
     );
+    // The box is a square, and the + glyph is drawn inside it: a horizontal arm
+    // across the box centre and a vertical arm down the centre.
+    assert!(
+        (box_rect.height() - box_rect.width()).abs() < 0.6,
+        "the +/- box is not a square: {}x{}",
+        box_rect.width(),
+        box_rect.height()
+    );
+    let mut arms: Vec<[egui::Pos2; 2]> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::LineSegment { points, stroke } => (stroke.width > 0.0
+                && points[0].x > box_rect.min.x - 0.5
+                && points[1].x < box_rect.max.x + 0.5
+                && points[0].y > box_rect.min.y - 0.5
+                && points[1].y < box_rect.max.y + 0.5)
+                .then(|| [points[0], points[1]]),
+            _ => None,
+        })
+        .collect();
+    arms.sort_by(|a, b| (b[1].y - b[0].y).total_cmp(&(a[1].y - a[0].y)));
+    assert_eq!(
+        arms.len(),
+        2,
+        "the collapsed + box paints a horizontal and a vertical arm inside the box"
+    );
+    let [vertical, horizontal] = [arms[0], arms[1]];
+    assert!(
+        (horizontal[0].y - box_rect.center().y).abs() < 0.6
+            && (horizontal[1].y - box_rect.center().y).abs() < 0.6
+            && horizontal[0].x < box_rect.center().x
+            && horizontal[1].x > box_rect.center().x,
+        "the horizontal arm is not across the box centre: {horizontal:?}"
+    );
+    assert!(
+        (vertical[0].x - box_rect.center().x).abs() < 0.6
+            && (vertical[1].x - box_rect.center().x).abs() < 0.6
+            && vertical[0].y < box_rect.center().y
+            && vertical[1].y > box_rect.center().y,
+        "the vertical arm is not down the box centre: {vertical:?}"
+    );
 }
 
 #[test]
@@ -1647,7 +1689,9 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
                     if r.rect.size() == egui::Vec2::new(179.0, 250.0) {
                         covers.push(r.rect);
                     }
-                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) {
+                    // 14x14 tick boxes in the book pane; the device pane's tree
+                    // paints its own 14x14 +/- boxes to the right of the pane.
+                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) && r.rect.max.x <= 850.0 {
                         boxes.push(r.rect);
                     }
                 }

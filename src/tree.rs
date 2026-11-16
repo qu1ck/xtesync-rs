@@ -339,10 +339,13 @@ impl TreeView {
                     Vec2::new(BOX_SIZE + BOX_GAP, self.item_height),
                     Sense::click(),
                 );
-                // 14 px box inside the 18 px cell: the cell centre is the trunk column,
-                // so the box sits centred over the line above its children.
-                let box_rect = box_rect.shrink(2.0);
+                // A small square box (14 px) centred in the 18 px cell: the cell
+                // centre is the trunk column, so the box sits centred over the line
+                // above its children.
+                let cell_mid = box_rect.center();
                 let expanded = self.is_expanded(&params.item.path);
+                let box_rect =
+                    egui::Rect::from_center_size(cell_mid, Vec2::new(BOX_SIZE, BOX_SIZE));
                 ui.painter().rect_stroke(
                     box_rect,
                     2.0,
@@ -364,10 +367,14 @@ impl TreeView {
                     );
                 }
                 if expanded {
-                    // The folder's trunk runs from its box down into the children level.
+                    // The folder's trunk runs from the box's bottom edge down to the
+                    // cell bottom, then into the children level.
                     self.dots(
                         ui,
-                        &[Pos2::new(mid.x, mid.y), Pos2::new(mid.x, box_rect.bottom())],
+                        &[
+                            Pos2::new(mid.x, box_rect.bottom()),
+                            Pos2::new(mid.x, cell_mid.y + self.item_height / 2.0),
+                        ],
                         params.theme.muted_foreground(),
                     );
                 }
