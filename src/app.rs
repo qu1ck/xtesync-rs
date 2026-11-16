@@ -17,7 +17,10 @@ use crate::opds::{Entry, Nav, OpdsClient, Shelf};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     LoadRoot,
-    OpenFeed { url: String, title: String },
+    OpenFeed {
+        url: String,
+        title: String,
+    },
     Search(String),
     DownloadBook(usize),
     RefreshDevice,
@@ -32,7 +35,10 @@ pub enum Cmd {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
-    Root { nav: Vec<Nav>, shelves: Vec<Shelf> },
+    Root {
+        nav: Vec<Nav>,
+        shelves: Vec<Shelf>,
+    },
     Feed {
         title: String,
         url: String,
@@ -43,7 +49,10 @@ pub enum Ev {
         per_page: Option<usize>,
     },
     DeviceStatus(DeviceStatus),
-    DeviceFiles { path: String, files: Vec<FileEntry> },
+    DeviceFiles {
+        path: String,
+        files: Vec<FileEntry>,
+    },
     Info(String),
     Warn(String),
     Error(String),
@@ -836,7 +845,7 @@ async fn run(
             }
         }
         Cmd::RefreshDevice => {
-            match resolve_device(cfg, std::time::Duration::from_millis(1500)).await {
+            match resolve_device(cfg, targets, std::time::Duration::from_millis(1500)).await {
                 Ok(r) => match DeviceClient::new(&r.host) {
                     Ok(client) => {
                         state.client = Some(client);

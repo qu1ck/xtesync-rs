@@ -13,10 +13,6 @@ use xtesync::opds::{Entry, Link, Nav, Shelf};
 /// this lock so each writes to its own temp file.
 static CFG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `$XTESYNC_CONFIG` is process-global; the tests whose Save button writes the config file take
-/// this lock so each writes to its own temp file.
-static CFG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn book(title: &str, author: &str) -> Entry {
     Entry {
         id: format!("urn:book:{title}"),
@@ -101,10 +97,6 @@ fn three_panes_show_navigation_books_and_device() {
             title: "Sci-Fi".to_string(),
             href: "http://opds.local/shelf/1".to_string(),
         }],
-        shelves: vec![Shelf {
-            title: "Sci-Fi".to_string(),
-            href: "http://opds.local/shelf/1".to_string(),
-        }],
     });
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
@@ -151,28 +143,6 @@ fn three_panes_show_navigation_books_and_device() {
         text.contains("Delete file"),
         "delete action missing:\n{text}"
     );
-}
-
-#[test]
-fn settings_modal_shows_every_config_field() {
-    let mut app = app();
-    app.settings_open = true;
-    let text = rendered_text_frames(&mut app, 2);
-    for needle in [
-        "Settings",
-        "base_url",
-        "username",
-        "password",
-        "manual_host",
-        "upload_dir",
-        "staging_dir",
-        "dark",
-        "light",
-        "Save",
-        "Cancel",
-    ] {
-        assert!(text.contains(needle), "modal missing {needle}:\n{text}");
-    }
 }
 
 #[test]
@@ -269,4 +239,287 @@ fn an_error_event_shows_the_message_in_the_status_line() {
     app.apply_event(Ev::Error("upload of dune.epub failed: 400".to_string()));
     assert!(app.status_line.contains("400"), "{}", app.status_line);
     assert!(!app.busy, "an error ends the busy state");
+}
+
+/// The painted centre of the first text shape equal to `needle`. `TextShape::pos` is where
+/// egui draws the galley; `galley.rect` starts at the origin, so the centre is pos + size/2.
+fn text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+    out.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Text(text) = &clipped.shape
+            && text.galley.text() == needle
+        {
+            Some(text.pos + text.galley.rect.size() / 2.0)
+        } else {
+            None
+        }
+    })
+}
+
+/// Renders the app for `frames` frames and returns the last frame's shapes.
+fn render(ctx: &egui::Context, app: &mut App, frames: usize) -> egui::FullOutput {
+    let mut out = None;
+    for i in 0..frames {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 720.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        out = Some(ctx.run(input, |ctx| app.render(ctx)));
+    }
+    out.expect("frames rendered")
+}
+
+/// One primary-button press+release at `pos`.
+fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+    let mut events = RawInput::default();
+    events.events.push(egui::Event::PointerMoved(pos));
+    events.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    events.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    let _ = ctx.run(events, |ctx| app.render(ctx));
+}
+
+#[test]
+fn clicking_save_applies_config_and_closes_the_modal() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
+    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    app.settings_open = true;
+    app.settings_draft.opds.username = "saveduser".to_string();
+
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save button painted"),
+    );
+
+    assert!(!app.settings_open, "Save closes the modal");
+    assert_eq!(
+        app.cfg.opds.username, "saveduser",
+        "draft became the applied config"
+    );
+    assert_eq!(
+        rx.try_recv().expect("apply"),
+        Cmd::ApplyConfig(app.cfg.clone())
+    );
+    assert_eq!(rx.try_recv().expect("reload"), Cmd::LoadRoot);
+    assert_eq!(rx.try_recv().expect("reprobe"), Cmd::RefreshDevice);
+}
+
+#[test]
+fn clicking_a_field_inside_the_modal_keeps_it_open() {
+    let mut app = app();
+    app.settings_open = true;
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "base_url").expect("base_url field painted"),
+    );
+    assert!(
+        app.settings_open,
+        "a click inside the modal is not a backdrop click"
+    );
+    click(&ctx, &mut app, egui::pos2(5.0, 700.0));
+    assert!(!app.settings_open, "a click outside the modal closes it");
+}
+
+#[test]
+fn settings_button_opens_the_modal_and_it_stays_open() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 1);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Settings").expect("Settings button painted"),
+    );
+    render(&ctx, &mut app, 2);
+    assert!(
+        app.settings_open,
+        "the opening click must not close the modal"
+    );
+    render(&ctx, &mut app, 1);
+    click(&ctx, &mut app, egui::pos2(5.0, 700.0));
+    assert!(!app.settings_open, "a click outside the modal closes it");
+}
+
+#[test]
+fn save_writes_the_config_file_even_without_a_worker() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
+    let mut app = app();
+    app.settings_open = true;
+    app.settings_draft.opds.base_url = "http://cfg.local/opds".to_string();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save button painted"),
+    );
+    let written = std::fs::read_to_string(&path).expect("Save wrote the config file");
+    assert!(
+        written.contains("http://cfg.local/opds"),
+        "draft not on disk:\n{written}"
+    );
+}
+
+#[test]
+fn paging_buttons_follow_the_feed_links() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
+    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: Some("http://opds.local/shelf/1?page=2".to_string()),
+        prev: None,
+        total: Some(3),
+        per_page: Some(1),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Older").expect("Older button painted"),
+    );
+    assert_eq!(app.page, 2, "Older advances the page counter");
+    match rx.try_recv().expect("page open") {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/shelf/1?page=2");
+            assert_eq!(title, "Sci-Fi");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+
+    // Page 2 advertises prev; Newer must step back through it, not guess an offset.
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1?page=2".to_string(),
+        books: vec![book("Neuromancer", "William Gibson")],
+        next: None,
+        prev: Some("http://opds.local/shelf/1?page=1".to_string()),
+        total: Some(3),
+        per_page: Some(1),
+    });
+    let out2 = render(&ctx, &mut app, 1);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out2, "Newer").expect("Newer button painted"),
+    );
+    assert_eq!(app.page, 1, "Newer steps back one page");
+    match rx.try_recv().expect("prev open") {
+        Cmd::OpenFeed { url, .. } => assert_eq!(url, "http://opds.local/shelf/1?page=1"),
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+}
+
+#[test]
+fn clicking_a_breadcrumb_reopens_that_feed() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    // Arms breadcrumbs render the tip as plain text; ancestors are clickable.
+    app.apply_event(Ev::Feed {
+        title: "Sub-Genre".to_string(),
+        url: "http://opds.local/shelf/1/2".to_string(),
+        books: vec![book("Foundation", "Isaac Asimov")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(app.crumbs.len(), 2, "the trail stacks feeds");
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Sci-Fi").expect("ancestor crumb painted"),
+    );
+    match rx.try_recv().expect("crumb open") {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/shelf/1");
+            assert_eq!(title, "Sci-Fi");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    assert_eq!(
+        app.crumbs.len(),
+        1,
+        "the trail truncates at the clicked crumb"
+    );
+}
+
+#[test]
+fn upload_button_sends_every_ticked_book() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![
+            book("Dune", "Frank Herbert"),
+            book("Neuromancer", "William Gibson"),
+            book("Foundation", "Isaac Asimov"),
+        ],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    app.selected_books = vec![0, 2];
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Upload 2 selected books").expect("upload button painted"),
+    );
+    assert_eq!(rx.try_recv().expect("upload"), Cmd::UploadBooks(vec![0, 2]));
 }

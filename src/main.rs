@@ -8,6 +8,7 @@ use std::time::Duration;
 use xtesync::app::{App, worker};
 use xtesync::config::{Config, OpdsConfig};
 use xtesync::device::DeviceClient;
+use xtesync::discovery::{DISCOVERY_PORT, broadcast_targets, discover};
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 use xtesync::opds::OpdsClient;
 
@@ -70,28 +71,6 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|e| anyhow!("eframe failed: {e}"))?;
-    Ok(())
-}
-
-/// Prints every Crosspoint device that answers UDP `hello` on the discovery port.
-async fn discover_cli() -> Result<()> {
-    let found = xtesync::discovery::discover(
-        &xtesync::discovery::broadcast_targets(xtesync::discovery::DISCOVERY_PORT),
-        Duration::from_secs(3),
-    )
-    .await?;
-    for d in &found {
-        println!(
-            "discovered ip={} hostname={} ws_port={}",
-            d.ip, d.hostname, d.ws_port
-        );
-    }
-    if found.is_empty() {
-        println!(
-            "no Crosspoint device answered UDP hello on port {}",
-            xtesync::discovery::DISCOVERY_PORT
-        );
-    }
     Ok(())
 }
 
