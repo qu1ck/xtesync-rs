@@ -216,6 +216,10 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
         total: None,
         per_page: None,
     };
+    // Raw markup of the current entry's summary/content element; Calibre stores book
+    // comments as HTML, so the child tags are re-serialised instead of flattened.
+    let mut in_summary = false;
+    let mut summary_markup = String::new();
     // Text accumulation keyed by the element we are inside.
     let mut text = String::new();
     let mut entry: Option<Entry> = None;
@@ -228,50 +232,92 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
             Event::Eof => break,
             Event::Start(el) => {
                 let name = el.name().local_name().into_inner().to_string();
-                match name.as_bytes() {
-                    b"entry" => {
-                        inside_entry = true;
-                        entry = Some(Entry {
-                            id: String::new(),
-                            title: String::new(),
-                            author: String::new(),
-                            updated: String::new(),
-                            summary: String::new(),
-                            links: Vec::new(),
-                            num_entries: None,
-                        });
+                if in_summary {
+                    summary_markup.push('<');
+                    summary_markup.push_str(&name);
+                    push_attrs(&el, &mut summary_markup);
+                    summary_markup.push('>');
+                } else {
+                    match name.as_bytes() {
+                        b"entry" => {
+                            inside_entry = true;
+                            summary_markup.clear();
+                            entry = Some(Entry {
+                                id: String::new(),
+                                title: String::new(),
+                                author: String::new(),
+                                updated: String::new(),
+                                summary: String::new(),
+                                links: Vec::new(),
+                                num_entries: None,
+                            });
+                        }
+                        b"summary" | b"content" if inside_entry => {
+                            in_summary = true;
+                            text.clear();
+                        }
+                        b"author" => author = String::new(),
+                        b"name" if inside_entry => in_author_name = true,
+                        _ => text.clear(),
                     }
-                    b"author" => author = String::new(),
-                    b"name" if inside_entry => in_author_name = true,
-                    _ => text.clear(),
                 }
             }
             Event::Empty(el) => {
-                let link = read_link(&el)?;
-                match &mut entry {
-                    Some(e) => e.links.push(link),
-                    None => feed.links.push(link),
+                if in_summary {
+                    let name = el.name().local_name().into_inner().to_string();
+                    summary_markup.push('<');
+                    summary_markup.push_str(&name);
+                    push_attrs(&el, &mut summary_markup);
+                    summary_markup.push_str("/>");
+                } else {
+                    let link = read_link(&el)?;
+                    match &mut entry {
+                        Some(e) => e.links.push(link),
+                        None => feed.links.push(link),
+                    }
                 }
             }
             Event::Text(t) => {
                 let s = t.xml10_content();
-                text.push_str(&s);
-                if in_author_name {
-                    author.push_str(&s);
+                if in_summary {
+                    summary_markup.push_str(&s);
+                } else {
+                    text.push_str(&s);
+                    if in_author_name {
+                        author.push_str(&s);
+                    }
                 }
             }
             Event::GeneralRef(r) => {
-                let s = resolve_entity(&r)?;
-                text.push_str(&s);
-                if in_author_name {
-                    author.push_str(&s);
+                if in_summary {
+                    summary_markup.push('&');
+                    summary_markup.push_str(r.as_ref());
+                    summary_markup.push(';');
+                } else {
+                    let s = resolve_entity(&r)?;
+                    text.push_str(&s);
+                    if in_author_name {
+                        author.push_str(&s);
+                    }
                 }
             }
             Event::End(el) => {
                 let name = el.name().local_name().into_inner().to_string();
-                match name.as_bytes() {
+                if in_summary {
+                    if matches!(name.as_bytes(), b"summary" | b"content") {
+                        in_summary = false;
                     b"title" => {
                         if let Some(e) = &mut entry {
+                            e.summary = std::mem::take(&mut summary_markup);
+                        }
+                        text.clear();
+                    } else {
+                        summary_markup.push_str("</");
+                        summary_markup.push_str(&name);
+                        summary_markup.push('>');
+                    }
+                } else {
+                    match name.as_bytes() {
                             e.title = std::mem::take(&mut text);
                         } else {
                             feed.title = std::mem::take(&mut text);
@@ -287,16 +333,6 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
                     b"updated" => {
                         if let Some(e) = &mut entry {
                             e.updated = std::mem::take(&mut text);
-                        }
-                    }
-                    b"summary" => {
-                        if let Some(e) = &mut entry {
-                            e.summary = std::mem::take(&mut text);
-                        }
-                    }
-                    b"content" => {
-                        if let Some(e) = &mut entry {
-                            e.summary = std::mem::take(&mut text);
                         }
                     }
                     b"totalResults" => {
@@ -358,6 +394,22 @@ fn resolve_entity(r: &quick_xml::events::BytesRef) -> Result<String> {
     char::from_u32(n)
         .map(|c| c.to_string())
         .context(format!("entity &{name}; is not a character"))
+}
+
+/// Re-serialises an element's attributes into the captured summary markup.
+fn push_attrs(el: &BytesStart, out: &mut String) {
+    for attr in el.attributes() {
+        let attr = match attr {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        out.push(' ');
+        out.push_str(attr.key.local_name().into_inner());
+        out.push_str("=\"");
+        let value = String::from(attr.value);
+        out.push_str(&value.replace('"', "&quot;"));
+        out.push('"');
+    }
 }
 
 fn read_link(el: &BytesStart) -> Result<Link> {

@@ -658,6 +658,8 @@ pub struct Book {
     pub title: &'static str,
     pub author: &'static str,
     pub shelves: &'static [u32],
+    /// Book comment as Calibre stores it: HTML markup.
+    pub summary: &'static str,
 }
 
 pub const BOOKS: &[Book] = &[
@@ -666,24 +668,28 @@ pub const BOOKS: &[Book] = &[
         title: "Dune",
         author: "Frank Herbert",
         shelves: &[1],
+        summary: "<p>A <b>desert</b> planet with <em>dunes</em> and <i>spice</i>.</p>",
     },
     Book {
         id: 2,
         title: "Neuromancer",
         author: "William Gibson",
         shelves: &[1, 2],
+        summary: "<p>Case is a <b>console cowboy</b>; see <a href=\"https://example.org/molly\">Molly</a>.</p>",
     },
     Book {
         id: 3,
         title: "Foundation",
         author: "Isaac Asimov",
         shelves: &[1],
+        summary: "<div><p>Psychohistory predicts the <b>fall</b> of the Empire.</p><p><i>Seldon</i> plans the <b>Foundation</b>.</p></div>",
     },
     Book {
         id: 4,
         title: "The Hobbit",
         author: "J. R. R. Tolkien",
         shelves: &[3],
+        summary: "<p>Entropy &amp; <b>ruin</b>, &#8212; a &copy; note.</p>",
     },
 ];
 
@@ -899,10 +905,11 @@ fn catalog_feed(root: &str, query: &str) -> String {
 
 fn book_entry(root: &str, book: &Book) -> String {
     format!(
-        "  <entry>\n    <title>{title}</title>\n    <id>urn:booklore:book:{id}</id>\n    <updated>2024-01-0{min}T00:00:00Z</updated>\n    <author><name>{author}</name></author>\n    <dc:language>en</dc:language>\n    <link href=\"{root}/{id}/download?fileId={id}\" rel=\"http://opds-spec.org/acquisition\" type=\"application/epub+zip\" title=\"EPUB\"/>\n    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"{root}/{id}/cover?2024-01-0{min}T00:00:00Z\" type=\"image/jpeg\"/>\n  </entry>",
+        "  <entry>\n    <title>{title}</title>\n    <id>urn:booklore:book:{id}</id>\n    <updated>2024-01-0{min}T00:00:00Z</updated>\n    <author><name>{author}</name></author>\n    <dc:language>en</dc:language>\n    <summary type=\"html\">{summary}</summary>\n    <link href=\"{root}/{id}/download?fileId={id}\" rel=\"http://opds-spec.org/acquisition\" type=\"application/epub+zip\" title=\"EPUB\"/>\n    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"{root}/{id}/cover?2024-01-0{min}T00:00:00Z\" type=\"image/jpeg\"/>\n  </entry>",
         id = book.id,
         title = escape(book.title),
         author = escape(book.author),
+        summary = book.summary,
         min = book.id % 9 + 1,
         root = root,
     )

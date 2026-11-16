@@ -30,6 +30,12 @@ fn book(title: &str, author: &str) -> Entry {
     }
 }
 
+fn book_html(title: &str, author: &str, html: &str) -> Entry {
+    let mut e = book(title, author);
+    e.summary = html.to_string();
+    e
+}
+
 fn status() -> DeviceStatus {
     DeviceStatus {
         version: "2.0.0".to_string(),
@@ -582,4 +588,32 @@ fn nav_link_clicks_replace_the_breadcrumb_trail() {
         "a top-level feed replaces the trail, it does not append"
     );
     assert_eq!(app.crumbs[0].title, "All books");
+}
+
+#[test]
+fn html_summaries_render_as_text_without_tags() {
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book_html(
+            "Dune",
+            "Frank Herbert",
+            "<p>A <b>desert</b> planet with <em>dunes</em>.</p>",
+        )],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let text = rendered_text(&mut app);
+    assert!(
+        text.contains("desert") && text.contains("dunes"),
+        "summary words missing from the row:\n{text}"
+    );
+    assert!(
+        !text.contains("<b>") && !text.contains("<p>") && !text.contains("</em>"),
+        "markup must be rendered as formatting, not painted as tags:\n{text}"
+    );
+    assert!(text.contains("Frank Herbert"), "row label missing:\n{text}");
 }

@@ -70,9 +70,10 @@ async fn shelves_are_listed_and_a_shelf_feed_lists_books() {
         shelf.entries.iter().all(|e| e.acquisition().is_some()),
         "every entry is acquirable"
     );
-    assert!(
-        shelf.entries.iter().all(|e| e.summary.is_empty()),
-        "catalog entries carry no content text: {shelf:?}"
+    assert_eq!(
+        shelf.entries[0].summary,
+        "<p>A <b>desert</b> planet with <em>dunes</em> and <i>spice</i>.</p>",
+        "Calibre HTML summaries keep their markup for the renderer: {shelf:?}"
     );
 }
 

@@ -4,5 +4,6 @@ pub mod app;
 pub mod config;
 pub mod device;
 pub mod discovery;
+pub mod html;
 pub mod mock;
 pub mod opds;

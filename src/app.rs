@@ -461,7 +461,13 @@ impl App {
                                     }
                                 }
                             });
-                            ui.label(entry.summary.clone());
+                            // Calibre summaries are HTML; render the subset as styled
+                            // runs, capped so a row stays compact.
+                            let segs = crate::html::truncate(
+                                &crate::html::html_segments(&entry.summary),
+                                160,
+                            );
+                            crate::html::render_segments(ui, &segs);
                         });
                 }
             });
