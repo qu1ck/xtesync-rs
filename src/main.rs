@@ -95,6 +95,28 @@ async fn discover_cli() -> Result<()> {
     Ok(())
 }
 
+/// Prints every Crosspoint device that answers UDP `hello` on the discovery port.
+async fn discover_cli() -> Result<()> {
+    let found = xtesync::discovery::discover(
+        &xtesync::discovery::broadcast_targets(xtesync::discovery::DISCOVERY_PORT),
+        Duration::from_secs(3),
+    )
+    .await?;
+    for d in &found {
+        println!(
+            "discovered ip={} hostname={} ws_port={}",
+            d.ip, d.hostname, d.ws_port
+        );
+    }
+    if found.is_empty() {
+        println!(
+            "no Crosspoint device answered UDP hello on port {}",
+            xtesync::discovery::DISCOVERY_PORT
+        );
+    }
+    Ok(())
+}
+
 /// Headless self-check: mock device + mock OPDS in-process, exercising discovery,
 /// device file ops, and OPDS browse/search/download. Run with `xvfb-run -a cargo run -- --smoke`.
 async fn smoke() -> Result<()> {

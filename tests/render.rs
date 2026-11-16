@@ -13,6 +13,10 @@ use xtesync::opds::{Entry, Link, Nav, Shelf};
 /// this lock so each writes to its own temp file.
 static CFG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// `$XTESYNC_CONFIG` is process-global; the tests whose Save button writes the config file take
+/// this lock so each writes to its own temp file.
+static CFG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn book(title: &str, author: &str) -> Entry {
     Entry {
         id: format!("urn:book:{title}"),
@@ -97,6 +101,10 @@ fn three_panes_show_navigation_books_and_device() {
             title: "Sci-Fi".to_string(),
             href: "http://opds.local/shelf/1".to_string(),
         }],
+        shelves: vec![Shelf {
+            title: "Sci-Fi".to_string(),
+            href: "http://opds.local/shelf/1".to_string(),
+        }],
     });
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
@@ -143,6 +151,28 @@ fn three_panes_show_navigation_books_and_device() {
         text.contains("Delete file"),
         "delete action missing:\n{text}"
     );
+}
+
+#[test]
+fn settings_modal_shows_every_config_field() {
+    let mut app = app();
+    app.settings_open = true;
+    let text = rendered_text_frames(&mut app, 2);
+    for needle in [
+        "Settings",
+        "base_url",
+        "username",
+        "password",
+        "manual_host",
+        "upload_dir",
+        "staging_dir",
+        "dark",
+        "light",
+        "Save",
+        "Cancel",
+    ] {
+        assert!(text.contains(needle), "modal missing {needle}:\n{text}");
+    }
 }
 
 #[test]
