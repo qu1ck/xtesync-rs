@@ -544,7 +544,11 @@ impl App {
                                             egui::pos2(cover_x, top),
                                             egui::pos2(right, top + cover_h + 34.0),
                                         ))
-                                        .layout(egui::Layout::top_down(egui::Align::RIGHT)),
+                                        .layout(egui::Layout::top_down(if cover.is_some() {
+                                            egui::Align::Center
+                                        } else {
+                                            egui::Align::RIGHT
+                                        })),
                                     |ui| {
                                         if let (Some(u), Some(image)) = (cover_url.as_ref(), &cover)
                                         {

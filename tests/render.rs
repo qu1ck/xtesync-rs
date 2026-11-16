@@ -848,6 +848,22 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             d.0.center().x < cover.max.x,
             "the button stays inside the cover column"
         );
+        let btn = rects
+            .iter()
+            .find(|r| {
+                r.width() > 80.0
+                    && r.width() < 90.0
+                    && r.height() > 25.0
+                    && r.height() < 40.0
+                    && r.min.y >= cover.max.y
+            })
+            .expect("the button frame under this cover");
+        assert!(
+            (btn.center().x - cover.center().x).abs() < 2.0,
+            "the button is centered under the cover: button center {:?} vs cover center {:?}",
+            btn.center().x,
+            cover.center().x
+        );
     }
     // The title renders bigger than body text.
     let title = texts
