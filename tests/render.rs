@@ -493,7 +493,7 @@ fn recv_cmd(rx: &mut mpsc::Receiver<Cmd>) -> Cmd {
 }
 
 #[test]
-fn paging_buttons_follow_the_feed_links() {
+fn pagination_links_come_from_the_first_next_link() {
     let (tx, mut rx) = mpsc::channel(16);
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
@@ -501,50 +501,62 @@ fn paging_buttons_follow_the_feed_links() {
     assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
-        url: "http://opds.local/shelf/1".to_string(),
+        url: "http://opds.local/shelf/1?page=1&size=50".to_string(),
         books: vec![book("Dune", "Frank Herbert")],
-        next: Some("http://opds.local/shelf/1?page=2".to_string()),
+        next: Some("http://opds.local/shelf/1?page=2&size=50".to_string()),
         prev: None,
         total: Some(3),
         per_page: Some(1),
     });
+    let tpl = "http://opds.local/shelf/1?page=2&size=50";
+    assert_eq!(
+        app.first_next,
+        Some((tpl.to_string(), 2)),
+        "the first next link is the template, pointing at page 2"
+    );
+    assert_eq!(
+        xtesync::app::page_link(tpl, 2, 3).as_deref(),
+        Some("http://opds.local/shelf/1?page=3&size=50"),
+        "page 3's link is generated from the template, not walked"
+    );
+
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
     click(
         &ctx,
         &mut app,
-        text_center(&out, "Older").expect("Older button painted"),
+        text_center(&out, "3").expect("page 3 painted by Pagination"),
     );
-    assert_eq!(app.page, 2, "Older advances the page counter");
+    assert_eq!(app.page, 3, "the page counter follows the clicked page");
     match recv_cmd(&mut rx) {
         Cmd::OpenFeed { url, title } => {
-            assert_eq!(url, "http://opds.local/shelf/1?page=2");
+            assert_eq!(url, "http://opds.local/shelf/1?page=3&size=50");
             assert_eq!(title, "Sci-Fi");
         }
         other => panic!("expected OpenFeed, got {other:?}"),
     }
+}
 
-    // Page 2 advertises prev; Newer must step back through it, not guess an offset.
+#[test]
+fn pagination_is_hidden_when_the_feed_has_one_page() {
+    let mut app = app();
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
-        url: "http://opds.local/shelf/1?page=2".to_string(),
-        books: vec![book("Neuromancer", "William Gibson")],
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![
+            book("Dune", "Frank Herbert"),
+            book("Neuromancer", "William Gibson"),
+        ],
         next: None,
-        prev: Some("http://opds.local/shelf/1?page=1".to_string()),
-        total: Some(3),
-        per_page: Some(1),
+        prev: None,
+        total: Some(2),
+        per_page: Some(50),
     });
-    let out2 = render(&ctx, &mut app, 1);
-    click(
-        &ctx,
-        &mut app,
-        text_center(&out2, "Newer").expect("Newer button painted"),
+    let text = rendered_text(&mut app);
+    assert!(
+        !text.contains("Previous") && !text.contains("Next"),
+        "one page shows no pagination: {text}"
     );
-    assert_eq!(app.page, 1, "Newer steps back one page");
-    match recv_cmd(&mut rx) {
-        Cmd::OpenFeed { url, .. } => assert_eq!(url, "http://opds.local/shelf/1?page=1"),
-        other => panic!("expected OpenFeed, got {other:?}"),
-    }
 }
 
 #[test]

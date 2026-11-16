@@ -117,6 +117,9 @@ pub struct App {
     pub page: usize,
     pub next_page: Option<String>,
     pub prev_page: Option<String>,
+    /// The first `next` link the server returned for this feed, with the page it points
+    /// at; page links are generated from it, so jumping to page 782 needs no hopping.
+    pub first_next: Option<(String, usize)>,
     pub total: Option<usize>,
     pub per_page: Option<usize>,
     pub query: String,
@@ -159,6 +162,7 @@ impl App {
             page: 1,
             next_page: None,
             prev_page: None,
+            first_next: None,
             total: None,
             per_page: None,
             books: Vec::new(),
@@ -202,6 +206,7 @@ impl App {
         self.page = 1;
         self.next_page = None;
         self.prev_page = None;
+        self.first_next = None;
     }
 
     /// Pulls every queued event into the app state; returns the number drained so
@@ -247,6 +252,11 @@ impl App {
                 self.selected_books.clear();
                 self.next_page = next;
                 self.prev_page = prev;
+                // The first next link pins the page-link template: its page parameter
+                // says which page the link points at, so any page is reachable from it.
+                if self.first_next.is_none() {
+                    self.first_next = self.next_page.clone().map(|u| (u, self.page + 1));
+                }
                 self.total = total;
                 self.per_page = per_page;
                 // Paging inside the same feed updates the tip crumb's URL; a new feed pushes.
@@ -414,38 +424,28 @@ impl App {
             ui.label(format!("page {}", self.page));
         });
 
-        // Paging: follow the feed's own prev/next links.
-        let prev = self.prev_page.clone();
-        let next = self.next_page.clone();
-        ui.horizontal(|ui| {
-            if Button::new("Newer")
-                .size(ButtonSize::Small)
-                .show(ui)
-                .clicked()
-                && prev.is_some()
-            {
-                self.page = self.page.saturating_sub(1);
-                self.send(Cmd::OpenFeed {
-                    url: prev.clone().unwrap(),
-                    title: self.feed_title.clone(),
-                });
+        // Paging: arms' Pagination. Total pages come from the feed's advertised
+        // total/itemsPerPage; each page's link is generated from the first `next` link
+        // the server returned, so jumping straight to page 782 needs no hopping.
+        let total_pages = self
+            .total
+            .zip(self.per_page)
+            .map(|(t, p)| t.div_ceil(p))
+            .unwrap_or(1);
+        if total_pages > 1 {
+            let resp = Pagination::new(self.page, total_pages).show(ui);
+            if resp.changed && resp.page != self.page {
+                self.page = resp.page;
+                if let Some((tpl, from)) = self.first_next.clone()
+                    && let Some(url) = page_link(&tpl, from, resp.page)
+                {
+                    self.send(Cmd::OpenFeed {
+                        url,
+                        title: self.feed_title.clone(),
+                    });
+                }
             }
-            if Button::new("Older")
-                .size(ButtonSize::Small)
-                .show(ui)
-                .clicked()
-                && next.is_some()
-            {
-                self.page += 1;
-                self.send(Cmd::OpenFeed {
-                    url: next.clone().unwrap(),
-                    title: self.feed_title.clone(),
-                });
-            }
-            if prev.is_none() && next.is_none() {
-                ui.label("(the feed advertises no paging links)");
-            }
-        });
+        }
 
         // Selection bar: ticks accumulate, so the count is the upload batch.
         if !self.selected_books.is_empty() {
@@ -1004,6 +1004,23 @@ fn feed_event(title: String, url: &url::Url, feed: crate::opds::Feed) -> Ev {
         total,
         per_page,
     }
+}
+
+/// Page `n`'s link, generated from the first `next` link: the query parameter whose value
+/// is `from` (the page that link points at) gets `n` substituted; path, size, and any
+/// search terms stay untouched.
+pub fn page_link(next: &str, from: usize, n: usize) -> Option<String> {
+    let mut u = url::Url::parse(next).ok()?;
+    let query = u.query()?.to_string();
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) if v.parse::<usize>() == Ok(from) => format!("{k}={n}"),
+            _ => kv.to_string(),
+        })
+        .collect();
+    u.set_query(Some(&parts.join("&")));
+    Some(u.to_string())
 }
 
 fn join_device_path(dir: &str, name: &str) -> String {
