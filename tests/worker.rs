@@ -1,5 +1,9 @@
 //! Worker command dispatch: OPDS feeds populate the worker's book list, device
 //! refresh resolves the manual host, and uploads require a downloaded book first.
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use egui::{RawInput, Vec2};
 
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -8,6 +12,11 @@ use xtesync::app::{App, Cmd, Ev, worker};
 use xtesync::config::Config;
 use xtesync::device::DeviceStatus;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
+
+/// `$XTESYNC_CONFIG` is process-global; the two tests that use the config file take this lock
+/// so they never set it against each other.
+static CFG_ENV: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn status() -> DeviceStatus {
     DeviceStatus {
@@ -24,8 +33,8 @@ fn status() -> DeviceStatus {
     }
 }
 
-/// Mock device + mock OPDS, wired into one config (manual host, staging dir, base_url).
-async fn fixtures() -> (Config, TempDir) {
+/// Mock device + mock OPDS, wired into one config; discovery targets stay on loopback.
+async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("Books")).expect("Books");
     let dev = start_mock_device(tmp.path().to_path_buf(), "mockx4", 81, false)
@@ -45,16 +54,17 @@ async fn fixtures() -> (Config, TempDir) {
     cfg.opds.username = "mockuser".to_string();
     cfg.opds.password = "mockpass".to_string();
     cfg.paths.staging_dir = tmp.path().join("staging").to_string_lossy().to_string();
-    (cfg, tmp)
+    (cfg, vec![SocketAddr::from(([127, 0, 0, 1], 59999))], tmp)
 }
 
 /// App built on the test's command channel, with App::new's startup commands drained.
 async fn app_with_drained_commands(
     tx_cmd: &mpsc::Sender<Cmd>,
     rx_cmd: &mut mpsc::Receiver<Cmd>,
+    cfg: &Config,
 ) -> App {
     let (_ev_tx, ev_rx) = mpsc::channel::<Ev>(8);
-    let app = App::new(tx_cmd.clone(), ev_rx);
+    let app = App::new(tx_cmd.clone(), ev_rx, cfg.clone());
     assert_eq!(rx_cmd.recv().await.expect("startup 1"), Cmd::LoadRoot);
     assert_eq!(rx_cmd.recv().await.expect("startup 2"), Cmd::RefreshDevice);
     app
@@ -62,10 +72,10 @@ async fn app_with_drained_commands(
 
 #[tokio::test]
 async fn refresh_device_reports_status_from_manual_host() {
-    let (cfg, _tmp) = fixtures().await;
+    let (cfg, targets, _tmp) = fixtures().await;
     let (tx_cmd, rx_cmd) = mpsc::channel(8);
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    tokio::spawn(worker(cfg, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
     tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
     match rx_ev.recv().await.expect("event") {
@@ -79,11 +89,11 @@ async fn refresh_device_reports_status_from_manual_host() {
 
 #[tokio::test]
 async fn status_success_queues_a_folder_listing() {
-    let (cfg, tmp) = fixtures().await;
+    let (cfg, targets, tmp) = fixtures().await;
     std::fs::write(tmp.path().join("Books/One.epub"), b"PKone").expect("One.epub");
     let (tx_cmd, mut rx_cmd) = mpsc::channel(8);
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd).await;
+    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
 
     // The UI reacts to a status event by asking for the current folder.
     app.apply_event(Ev::DeviceStatus(status()));
@@ -94,7 +104,7 @@ async fn status_success_queues_a_folder_listing() {
     );
 
     // Give the worker the channel: resolve the device, then list a real folder.
-    tokio::spawn(worker(cfg, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
     tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
     tx_cmd
         .send(Cmd::DeviceList("/Books".to_string()))
@@ -116,12 +126,12 @@ async fn status_success_queues_a_folder_listing() {
 
 #[tokio::test]
 async fn upload_requires_the_book_to_be_downloaded_first() {
-    let (cfg, _tmp) = fixtures().await;
+    let (cfg, targets, _tmp) = fixtures().await;
     let base = cfg.opds.base_url.clone();
     let (tx_cmd, mut rx_cmd) = mpsc::channel(8);
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd).await;
-    tokio::spawn(worker(cfg, rx_cmd, tx_ev));
+    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
     // The worker's book list comes from a real feed; UI indices index into it.
     tx_cmd
@@ -141,23 +151,23 @@ async fn upload_requires_the_book_to_be_downloaded_first() {
         other => panic!("expected DeviceStatus, got {other:?}"),
     }
 
-    app.selected_book = Some(0);
-    app.send(Cmd::UploadBook(0));
+    app.selected_books = vec![0];
+    app.send(Cmd::UploadBooks(vec![0]));
     match rx_ev.recv().await.expect("event") {
-        Ev::Warn(msg) => assert!(msg.contains("not downloaded yet"), "{msg}"),
-        other => panic!("expected a warning, got {other:?}"),
+        Ev::Error(msg) => assert!(msg.contains("not downloaded yet"), "{msg}"),
+        other => panic!("expected an error, got {other:?}"),
     }
 }
 
 #[tokio::test]
 async fn uploaded_book_lands_in_the_device_upload_folder() {
-    let (cfg, tmp) = fixtures().await;
+    let (cfg, targets, tmp) = fixtures().await;
     let base = cfg.opds.base_url.clone();
     let staging = cfg.staging_dir();
     let (tx_cmd, mut rx_cmd) = mpsc::channel(8);
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd).await;
-    tokio::spawn(worker(cfg, rx_cmd, tx_ev));
+    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
     tx_cmd
         .send(Cmd::OpenFeed {
@@ -167,12 +177,9 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         .await
         .expect("send");
     match rx_ev.recv().await.expect("feed event") {
-        Ev::Feed { books, .. } => {
-            app.apply_event(Ev::Feed {
-                title: "All books".to_string(),
-                books: books.clone(),
-            });
-            app.selected_book = Some(0);
+        ev @ Ev::Feed { .. } => {
+            app.apply_event(ev);
+            app.selected_books = vec![0];
         }
         other => panic!("expected Feed, got {other:?}"),
     }
@@ -191,9 +198,12 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         "downloaded book is staged"
     );
 
-    app.send(Cmd::UploadBook(0));
+    app.send(Cmd::UploadBooks(vec![0]));
     match rx_ev.recv().await.expect("upload event") {
-        Ev::Info(msg) => assert!(msg.contains("uploaded Dune.epub"), "{msg}"),
+        Ev::Info(msg) => assert!(
+            msg.contains("uploaded 1 books") && msg.contains("Dune.epub"),
+            "{msg}"
+        ),
         other => panic!("expected Info, got {other:?}"),
     }
     let uploaded =
@@ -202,4 +212,162 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         uploaded.starts_with(b"PK"),
         "the device received the epub bytes"
     );
+}
+
+#[tokio::test]
+async fn applying_settings_saves_the_config_and_reloads_the_catalog() {
+    // `Config::file_path` reads `$XTESYNC_CONFIG`; it is process-global, so this file path is
+    // fixed for the test's lifetime and no other test here uses the config file.
+    let (cfg, targets, tmp) = fixtures().await;
+    let cfg_path = tmp.path().join("config.toml");
+    let _guard = CFG_ENV.lock().await;
+    unsafe { std::env::set_var("XTESYNC_CONFIG", &cfg_path) };
+    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+
+    let mut new_cfg = cfg.clone();
+    new_cfg.device.upload_dir = "/Library".to_string();
+    tx_cmd
+        .send(Cmd::ApplyConfig(new_cfg.clone()))
+        .await
+        .expect("send");
+    match rx_ev.recv().await.expect("save event") {
+        Ev::Info(msg) => assert!(msg.contains("settings saved"), "{msg}"),
+        other => panic!("expected Info, got {other:?}"),
+    }
+    let written = std::fs::read_to_string(&cfg_path).expect("config file was written");
+    assert!(
+        written.contains("/Library"),
+        "upload_dir not persisted:\n{written}"
+    );
+
+    // The OPDS client was rebuilt from the saved config; the catalog still loads.
+    tx_cmd.send(Cmd::LoadRoot).await.expect("send");
+    match rx_ev.recv().await.expect("root event") {
+        Ev::Root { shelves, .. } => assert_eq!(shelves.len(), 3, "catalog reloaded"),
+        other => panic!("expected Root, got {other:?}"),
+    }
+
+    // Rebuild must react to a bad base_url: the old client is replaced, not kept.
+    let mut bad = new_cfg.clone();
+    bad.opds.base_url = "not-a-url".to_string();
+    tx_cmd.send(Cmd::ApplyConfig(bad)).await.expect("send");
+    match rx_ev.recv().await.expect("reject event") {
+        Ev::Error(msg) => assert!(
+            msg.contains("settings:") && msg.contains("not-a-url"),
+            "{msg}"
+        ),
+        other => panic!("expected settings error, got {other:?}"),
+    }
+}
+
+/// Renders the app for `frames` frames and returns the last frame's shapes.
+fn render(ctx: &egui::Context, app: &mut App, frames: usize) -> egui::FullOutput {
+    let mut out = None;
+    for i in 0..frames {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 720.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        out = Some(ctx.run(input, |ctx| app.render(ctx)));
+    }
+    out.expect("frames rendered")
+}
+
+fn text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+    out.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Text(text) = &clipped.shape
+            && text.galley.text() == needle
+        {
+            Some(text.pos + text.galley.rect.size() / 2.0)
+        } else {
+            None
+        }
+    })
+}
+
+/// One primary-button press+release at `pos`.
+fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+    let mut events = RawInput::default();
+    events.events.push(egui::Event::PointerMoved(pos));
+    events.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    events.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    let _ = ctx.run(events, |ctx| app.render(ctx));
+}
+
+#[tokio::test]
+async fn settings_save_click_writes_the_config_file() {
+    let (cfg, targets, tmp) = fixtures().await;
+    let cfg_path = tmp.path().join("config.toml");
+    let _guard = CFG_ENV.lock().await;
+    unsafe { std::env::set_var("XTESYNC_CONFIG", &cfg_path) };
+    let (tx_cmd, mut rx_cmd) = mpsc::channel(32);
+    let (_tx_ev, rx_ev) = mpsc::channel(32);
+    let mut app = App::new(tx_cmd.clone(), rx_ev, cfg.clone());
+
+    app.settings_open = true;
+    app.settings_draft.device.upload_dir = "/FromGui".to_string();
+
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let pos = text_center(&out, "Save").expect("Save button painted");
+    click(&ctx, &mut app, pos);
+
+    // App's startup commands plus the Save click's commands.
+    let mut queued = Vec::new();
+    while let Ok(cmd) = rx_cmd.try_recv() {
+        queued.push(cmd);
+    }
+    assert!(
+        queued.contains(&Cmd::ApplyConfig(app.cfg.clone())),
+        "Save did not send ApplyConfig: {queued:?}"
+    );
+
+    // Hand the queue to the worker; it must write the draft to the config file.
+    let (tx_ev, mut rx_ev) = mpsc::channel(32);
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    for cmd in queued {
+        tx_cmd.send(cmd).await.expect("feed worker");
+    }
+    let mut written = String::new();
+    for _ in 0..300 {
+        written = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        if written.contains("/FromGui") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        written.contains("/FromGui"),
+        "Save did not write the draft to disk:\n{written}"
+    );
+    let mut found_info = false;
+    for _ in 0..60 {
+        if let Ok(Ev::Info(msg)) = rx_ev.try_recv()
+            && msg.contains("settings saved")
+        {
+            found_info = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found_info, "no 'settings saved' event");
 }

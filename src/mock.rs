@@ -867,6 +867,12 @@ fn catalog_feed(root: &str, query: &str) -> String {
             page_link(page + 1)
         ));
     }
+    if page > 1 {
+        paging.push_str(&format!(
+            "\n  <link rel=\"prev\" href=\"{}\" type=\"{feed_link}\"/>",
+            page_link(page - 1)
+        ));
+    }
     paging.push_str(&format!(
         "\n  <link rel=\"last\" href=\"{}\" type=\"{feed_link}\"/>",
         page_link(pages)

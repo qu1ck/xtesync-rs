@@ -1,6 +1,7 @@
 //! End-to-end GUI event flow: App + worker against the mock OPDS server and the
 //! mock Crosspoint device, driven by the same drain-the-channel loop the UI uses.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -10,8 +11,10 @@ use xtesync::app::{App, Cmd, worker};
 use xtesync::config::Config;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 
-/// Starts both mocks and returns a config pointing at them.
-async fn fixtures() -> (Config, TempDir) {
+/// Starts both mocks. Discovery targets are a dead loopback port, so the worker resolves
+/// `manual_host` (the mock's ephemeral HTTP address); discovery precedence is covered in
+/// `tests/discovery.rs`.
+async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("Books")).expect("Books");
     std::fs::write(tmp.path().join("Books/Existing.epub"), b"PKexisting").expect("Existing");
@@ -32,16 +35,16 @@ async fn fixtures() -> (Config, TempDir) {
     cfg.opds.username = "mockuser".to_string();
     cfg.opds.password = "mockpass".to_string();
     cfg.paths.staging_dir = tmp.path().join("staging").to_string_lossy().to_string();
-    (cfg, tmp)
+    (cfg, vec![SocketAddr::from(([127, 0, 0, 1], 59999))], tmp)
 }
 
 #[tokio::test]
 async fn gui_loads_the_catalog_and_the_device_folder() {
-    let (cfg, _tmp) = fixtures().await;
+    let (cfg, targets, _tmp) = fixtures().await;
     let (tx_cmd, rx_cmd) = mpsc::channel(32);
     let (tx_ev, rx_ev) = mpsc::channel(32);
-    tokio::spawn(worker(cfg, rx_cmd, tx_ev));
-    let mut app = App::new(tx_cmd, rx_ev);
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    let mut app = App::new(tx_cmd, rx_ev, cfg);
 
     drain(&mut app, 20).await;
 
@@ -81,7 +84,7 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
     assert_eq!(app.feed_title, "Sci-Fi");
 
     // The book row: download to staging, then upload to the device.
-    app.selected_book = Some(0);
+    app.selected_books = vec![0];
     app.send(Cmd::DownloadBook(0));
     drain(&mut app, 10).await;
     assert!(
@@ -89,10 +92,10 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
         "download: {}",
         app.status_line
     );
-    app.send(Cmd::UploadBook(0));
+    app.send(Cmd::UploadBooks(vec![0]));
     drain(&mut app, 15).await;
     assert!(
-        app.status_line.starts_with("uploaded Dune.epub"),
+        app.status_line.starts_with("uploaded 1 books: Dune.epub"),
         "upload: {}",
         app.status_line
     );

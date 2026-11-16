@@ -106,15 +106,15 @@ async fn catalog_pagination_reports_next_page() {
 async fn search_matches_title_and_author() {
     let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
     let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
-    let by_title = client.search("dune").await.expect("search dune");
+    let by_title = client.search("dune").await.expect("search dune").1;
     assert_eq!(by_title.entries.len(), 1);
     assert_eq!(by_title.entries[0].title, "Dune");
 
-    let by_author = client.search("gibson").await.expect("search gibson");
+    let by_author = client.search("gibson").await.expect("search gibson").1;
     assert_eq!(by_author.entries.len(), 1);
     assert_eq!(by_author.entries[0].title, "Neuromancer");
 
-    let none = client.search("nonexistent").await.expect("search empty");
+    let none = client.search("nonexistent").await.expect("search empty").1;
     assert!(none.entries.is_empty());
 }
 
@@ -151,4 +151,35 @@ async fn wrong_password_is_a_login_error() {
     let client = xtesync::opds::OpdsClient::new(&bad).expect("client");
     let err = client.root().await.expect_err("401 must be an error");
     assert!(err.to_string().contains("401"), "{err}");
+}
+
+#[tokio::test]
+async fn feed_paging_is_parsed_and_followed() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let base = client_cfg.base_url.clone();
+
+    let page1 = client
+        .feed(&Url::parse(&format!("{base}/catalog?page=1&size=2")).expect("url"))
+        .await
+        .expect("page 1");
+    assert_eq!(page1.per_page, Some(2), "itemsPerPage parsed: {page1:?}");
+    assert_eq!(page1.total, Some(4), "totalResults parsed: {page1:?}");
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(
+        page1.page_link("next").map(|l| l.href.clone()),
+        Some(format!("{base}/catalog?page=2&size=2")),
+        "next link: {page1:?}"
+    );
+    assert_eq!(page1.page_link("prev"), None, "page 1 has no prev");
+
+    let next = Url::parse(&page1.page_link("next").expect("next").href).expect("next url");
+    let page2 = client.feed(&next).await.expect("page 2");
+    assert_eq!(page2.entries.len(), 2);
+    assert_eq!(
+        page2.page_link("prev").map(|l| l.href.clone()),
+        Some(format!("{base}/catalog?page=1&size=2")),
+        "prev link: {page2:?}"
+    );
+    assert_eq!(page2.page_link("next"), None, "last page has no next");
 }

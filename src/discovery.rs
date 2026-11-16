@@ -98,9 +98,15 @@ pub async fn discover(targets: &[SocketAddr], timeout: Duration) -> Result<Vec<D
     Ok(found)
 }
 
-/// Locates a device: UDP discovery first, then `device.manual_host` from config.
-pub async fn resolve_device(cfg: &Config, timeout: Duration) -> Result<Resolved> {
-    let found = discover(&broadcast_targets(DISCOVERY_PORT), timeout).await?;
+/// Locates a device: UDP discovery on `targets` first, then `device.manual_host` from config.
+/// Production passes `broadcast_targets(DISCOVERY_PORT)`; tests pass loopback targets so the
+/// broadcast never reaches a real device on the LAN.
+pub async fn resolve_device(
+    cfg: &Config,
+    targets: &[SocketAddr],
+    timeout: Duration,
+) -> Result<Resolved> {
+    let found = discover(targets, timeout).await?;
     if let Some(d) = found.first() {
         return Ok(Resolved {
             host: d.ip.to_string(),

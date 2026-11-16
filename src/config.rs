@@ -53,7 +53,7 @@ fn default_staging_dir() -> String {
     "$HOME/.cache/xtesync".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GuiConfig {
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -61,6 +61,14 @@ pub struct GuiConfig {
 
 fn default_theme() -> String {
     "dark".to_string()
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            theme: default_theme(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -94,6 +102,18 @@ impl Config {
             .with_context(|| format!("reading {}", path.display()))?;
         let cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Loads the config; when the file is missing, writes defaults so the user has a real
+    /// file to edit (the app also writes it on Settings Save).
+    pub fn load_or_create() -> Result<Self> {
+        let path = Self::file_path()?;
+        if path.exists() {
+            return Self::load();
+        }
+        let cfg = Self::default();
+        cfg.save()?;
         Ok(cfg)
     }
 
@@ -164,5 +184,25 @@ mod tests {
             expand_home("/srv/staging", &home),
             PathBuf::from("/srv/staging")
         );
+    }
+
+    #[test]
+    fn missing_config_file_is_created_with_defaults() {
+        // `$XTESYNC_CONFIG` is process-global; no other test here reads the config file.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
+        assert!(!path.exists(), "no config file to begin with");
+
+        let cfg = Config::load_or_create().expect("load_or_create");
+        assert!(path.exists(), "config file was created");
+        assert_eq!(cfg, Config::default());
+        let written = std::fs::read_to_string(&path).expect("written file");
+        assert!(written.contains("upload_dir"), "{written}");
+
+        // Once the file exists, the loaded values come from it, not from defaults.
+        std::fs::write(&path, "[device]\nupload_dir = \"/Library\"\n").expect("rewrite");
+        let cfg2 = Config::load_or_create().expect("reload");
+        assert_eq!(cfg2.device.upload_dir, "/Library");
     }
 }

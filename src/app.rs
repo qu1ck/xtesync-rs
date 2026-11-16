@@ -6,6 +6,7 @@
 
 use armas::prelude::*;
 use egui::{Context, SidePanel, Ui};
+use std::net::SocketAddr;
 use tokio::sync::mpsc;
 
 use crate::config::Config;
@@ -21,15 +22,26 @@ pub enum Cmd {
     DownloadBook(usize),
     RefreshDevice,
     DeviceList(String),
-    UploadBook(usize),
+    /// Upload every selected book; the worker downloads-then-uploads each.
+    UploadBooks(Vec<usize>),
     DeviceDownload(usize),
     DeviceDelete(usize),
+    /// Persist `cfg` to the config file and rebuild the OPDS client from it.
+    ApplyConfig(Config),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
     Root { nav: Vec<Nav>, shelves: Vec<Shelf> },
-    Feed { title: String, books: Vec<Entry> },
+    Feed {
+        title: String,
+        url: String,
+        books: Vec<Entry>,
+        next: Option<String>,
+        prev: Option<String>,
+        total: Option<usize>,
+        per_page: Option<usize>,
+    },
     DeviceStatus(DeviceStatus),
     DeviceFiles { path: String, files: Vec<FileEntry> },
     Info(String),
@@ -37,14 +49,48 @@ pub enum Ev {
     Error(String),
 }
 
+/// Save/Cancel outcome of the Settings modal.
+enum ModalAction {
+    Save,
+    Cancel,
+    Stay,
+}
+
+/// One breadcrumb: the feed title and the URL that shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crumb {
+    pub title: String,
+    pub url: String,
+}
+
 pub struct App {
     tx: mpsc::Sender<Cmd>,
     rx: mpsc::Receiver<Ev>,
+    /// Applied config; the worker gets a clone via `Cmd::ApplyConfig`.
+    pub cfg: Config,
+    /// Draft copy edited inside the Settings modal.
+    pub settings_draft: Config,
+    pub settings_open: bool,
+    /// Frame counter, bumped in `render`; the opening frame is recorded on
+    /// `settings_opened_frame` so the backdrop/Escape check ignores it.
+    pub frame: usize,
+    /// Frame in which the modal was opened; the backdrop/Escape check skips the opening
+    /// frame so the click that opened the modal does not close it.
+    pub settings_opened_frame: usize,
     pub nav: Vec<Nav>,
     pub shelves: Vec<Shelf>,
     pub feed_title: String,
     pub books: Vec<Entry>,
-    pub selected_book: Option<usize>,
+    /// Indexes of books ticked for upload (ascending order of clicks).
+    pub selected_books: Vec<usize>,
+    /// Breadcrumb trail: the root is implicit; each entry is one opened feed.
+    pub crumbs: Vec<Crumb>,
+    /// 1-based page of the current feed, tracked from the next/prev clicks.
+    pub page: usize,
+    pub next_page: Option<String>,
+    pub prev_page: Option<String>,
+    pub total: Option<usize>,
+    pub per_page: Option<usize>,
     pub query: String,
     pub device_status: Option<DeviceStatus>,
     pub device_path: String,
@@ -59,15 +105,26 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tx: mpsc::Sender<Cmd>, rx: mpsc::Receiver<Ev>) -> Self {
+    pub fn new(tx: mpsc::Sender<Cmd>, rx: mpsc::Receiver<Ev>, cfg: Config) -> Self {
         let mut app = Self {
             tx,
             rx,
+            cfg: cfg.clone(),
+            settings_draft: cfg,
+            settings_open: false,
+            settings_opened_frame: 0,
+            frame: 0,
             nav: Vec::new(),
             shelves: Vec::new(),
             feed_title: String::from("OPDS"),
+            selected_books: Vec::new(),
+            crumbs: Vec::new(),
+            page: 1,
+            next_page: None,
+            prev_page: None,
+            total: None,
+            per_page: None,
             books: Vec::new(),
-            selected_book: None,
             query: String::new(),
             device_status: None,
             device_path: "/".to_string(),
@@ -112,6 +169,10 @@ impl App {
             Ev::Root { nav, shelves } => {
                 self.nav = nav;
                 self.shelves = shelves;
+                self.crumbs.clear();
+                self.page = 1;
+                self.next_page = None;
+                self.prev_page = None;
                 self.status_line = format!(
                     "root: {} links, {} shelves",
                     self.nav.len(),
@@ -119,10 +180,35 @@ impl App {
                 );
                 self.busy = false;
             }
-            Ev::Feed { title, books } => {
+            Ev::Feed {
+                title,
+                url,
+                books,
+                next,
+                prev,
+                total,
+                per_page,
+            } => {
                 self.feed_title = title;
                 self.books = books;
-                self.selected_book = None;
+                self.selected_books.clear();
+                self.next_page = next;
+                self.prev_page = prev;
+                self.total = total;
+                self.per_page = per_page;
+                // Paging inside the same feed updates the tip crumb's URL; a new feed pushes.
+                match self.crumbs.last_mut() {
+                    Some(c) if c.title == self.feed_title => {
+                        c.url = url;
+                    }
+                    _ => {
+                        self.crumbs.push(Crumb {
+                            title: self.feed_title.clone(),
+                            url,
+                        });
+                        self.page = 1;
+                    }
+                }
                 self.status_line = format!("{} books", self.books.len());
                 self.busy = false;
             }
@@ -160,7 +246,6 @@ impl App {
             }
         }
     }
-
     fn render_nav(&mut self, ui: &mut Ui) {
         ui.heading("Server");
         if Button::new("Root")
@@ -170,29 +255,7 @@ impl App {
         {
             self.send(Cmd::LoadRoot);
         }
-        ui.add_space(8.0);
-        ui.label("Navigation");
-        for item in self.nav.clone() {
-            let active = self.feed_title == item.title;
-            if ui.selectable_label(active, item.title.clone()).clicked() {
-                self.send(Cmd::OpenFeed {
-                    url: item.href.clone(),
-                    title: item.title.clone(),
-                });
-            }
-        }
-        ui.add_space(8.0);
-        ui.label("Shelves");
-        for shelf in self.shelves.clone() {
-            let active = self.feed_title == shelf.title;
-            if ui.selectable_label(active, shelf.title.clone()).clicked() {
-                self.send(Cmd::OpenFeed {
-                    url: shelf.href.clone(),
-                    title: shelf.title.clone(),
-                });
-            }
-        }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             // Leave room for the Go button; SearchInput consumes the rest of the row.
             let width = ui.available_width() - 54.0;
@@ -204,51 +267,183 @@ impl App {
                 self.send(Cmd::Search(self.query.clone()));
             }
         });
+        ui.add_space(8.0);
+        ui.label("Navigation");
+        // The lists scroll; the panel height is the window, so long nav lists stay usable.
+        egui::ScrollArea::vertical()
+            .id_salt("nav_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for item in self.nav.clone() {
+                    let active = self.feed_title == item.title;
+                    if ui.selectable_label(active, item.title.clone()).clicked() {
+                        self.send(Cmd::OpenFeed {
+                            url: item.href.clone(),
+                            title: item.title.clone(),
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label("Shelves");
+                for shelf in self.shelves.clone() {
+                    let active = self.feed_title == shelf.title;
+                    if ui.selectable_label(active, shelf.title.clone()).clicked() {
+                        self.send(Cmd::OpenFeed {
+                            url: shelf.href.clone(),
+                            title: shelf.title.clone(),
+                        });
+                    }
+                }
+            });
     }
 
     fn render_books(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.heading(&self.feed_title);
-            ui.label(format!("{} books", self.books.len()));
-        });
-        for (i, book) in self.books.clone().into_iter().enumerate() {
-            let card = Card::new()
-                .variant(armas::CardVariant::Outlined)
-                .clickable(true);
-            let resp = ui.push_id(format!("book_{i}"), |ui| {
-                card.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} - {}", book.title, book.author));
-                        if Button::new("Download")
-                            .size(ButtonSize::Small)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.send(Cmd::DownloadBook(i));
-                        }
-                    });
-                    ui.label(book.summary.clone());
-                })
-            });
-            if resp.inner.clicked() {
-                self.selected_book = Some(i);
+        // Breadcrumbs: Root, then each opened feed; the tip is the current feed.
+        let crumbs = self.crumbs.clone();
+        let resp = Breadcrumb::new().show(ui, |bc| {
+            if crumbs.is_empty() {
+                let _ = bc.item("Root", None).current();
+            } else {
+                bc.item("Root", None);
+                for (i, c) in crumbs.iter().enumerate() {
+                    if i + 1 == crumbs.len() {
+                        let _ = bc.item(&c.title, None).current();
+                    } else {
+                        bc.item(&c.title, None);
+                    }
+                }
             }
-            if self.selected_book == Some(i) {
-                ui.label("selected for upload");
+        });
+        if let Some(idx) = resp.clicked {
+            if crumbs.is_empty() {
+                return;
+            }
+            if idx == 0 {
+                self.crumbs.clear();
+                self.page = 1;
+                self.send(Cmd::LoadRoot);
+            } else {
+                let c = crumbs[idx - 1].clone();
+                self.crumbs.truncate(idx);
+                self.page = 1;
+                self.send(Cmd::OpenFeed {
+                    url: c.url.clone(),
+                    title: c.title.clone(),
+                });
             }
         }
-        if let Some(i) = self.selected_book {
+
+        ui.horizontal(|ui| {
+            ui.label(format!("{} books", self.books.len()));
+            if let Some(t) = self.total {
+                ui.label(format!("of {t}"));
+            }
+            ui.label(format!("page {}", self.page));
+        });
+
+        // Paging: follow the feed's own prev/next links.
+        let prev = self.prev_page.clone();
+        let next = self.next_page.clone();
+        ui.horizontal(|ui| {
+            if Button::new("Newer")
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+                && prev.is_some()
+            {
+                self.page = self.page.saturating_sub(1);
+                self.send(Cmd::OpenFeed {
+                    url: prev.clone().unwrap(),
+                    title: self.feed_title.clone(),
+                });
+            }
+            if Button::new("Older")
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+                && next.is_some()
+            {
+                self.page += 1;
+                self.send(Cmd::OpenFeed {
+                    url: next.clone().unwrap(),
+                    title: self.feed_title.clone(),
+                });
+            }
+            if prev.is_none() && next.is_none() {
+                ui.label("(the feed advertises no paging links)");
+            }
+        });
+
+        // Selection bar: ticks accumulate, so the count is the upload batch.
+        if !self.selected_books.is_empty() {
             ui.horizontal(|ui| {
-                ui.label(format!("selected: {}", self.books[i].title));
+                ui.label(format!("{} selected", self.selected_books.len()));
                 if Button::new("Send to device")
                     .size(ButtonSize::Small)
                     .show(ui)
                     .clicked()
                 {
-                    self.send(Cmd::UploadBook(i));
+                    self.send(Cmd::UploadBooks(self.selected_books.clone()));
                 }
             });
         }
+
+        let theme = ui.ctx().armas_theme();
+        egui::ScrollArea::vertical()
+            .id_salt("book_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, entry) in self.books.clone().into_iter().enumerate() {
+                    let open = entry.open_url();
+                    let selected = self.selected_books.contains(&i);
+                    // The frame paints its fill before the content, so a ticked row tints
+                    // without covering its text (arms' clickable Card paints over content).
+                    let bg = if selected {
+                        theme.accent()
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if open.is_none() {
+                                    let mut ticked = selected;
+                                    if ui.checkbox(&mut ticked, "").changed() {
+                                        if ticked {
+                                            self.selected_books.push(i);
+                                        } else {
+                                            self.selected_books.retain(|x| *x != i);
+                                        }
+                                    }
+                                    ui.label(format!("{} - {}", entry.title, entry.author));
+                                    if Button::new("Download")
+                                        .size(ButtonSize::Small)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        self.send(Cmd::DownloadBook(i));
+                                    }
+                                } else {
+                                    ui.label(format!("{} - {}", entry.title, entry.author));
+                                    if Button::new("Open")
+                                        .size(ButtonSize::Small)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        self.send(Cmd::OpenFeed {
+                                            url: open.clone().unwrap(),
+                                            title: entry.title.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                            ui.label(entry.summary.clone());
+                        });
+                }
+            });
     }
 
     fn render_device(&mut self, ui: &mut Ui) {
@@ -301,15 +496,17 @@ impl App {
                 .position(|f| format!("{}/{}", self.device_path, f.name) == name);
             self.selected_file = idx;
         }
+        let n = self.selected_books.len();
+        // One row per action pair: the 300px panel clips a three-button row.
+        if Button::new(format!("Upload {n} selected books"))
+            .size(ButtonSize::Small)
+            .show(ui)
+            .clicked()
+            && n > 0
+        {
+            self.send(Cmd::UploadBooks(self.selected_books.clone()));
+        }
         ui.horizontal(|ui| {
-            if Button::new("Upload selected book")
-                .size(ButtonSize::Small)
-                .show(ui)
-                .clicked()
-                && let Some(i) = self.selected_book
-            {
-                self.send(Cmd::UploadBook(i));
-            }
             if Button::new("Download file")
                 .size(ButtonSize::Small)
                 .show(ui)
@@ -330,8 +527,156 @@ impl App {
         });
     }
 
+    /// Settings modal: edits a draft copy of the config. Save applies it locally, sends
+    /// `Cmd::ApplyConfig` (worker saves the file and rebuilds the OPDS client), then reloads
+    /// the catalog and re-probes the device. Cancel discards the draft; Escape/backdrop click
+    /// closes without saving.
+    fn render_settings(&mut self, ctx: &Context) {
+        if !self.settings_open {
+            return;
+        }
+        let outcome = egui::Modal::new(egui::Id::new("settings_modal")).show(ctx, |ui| {
+            let inner = Card::new()
+                .variant(armas::CardVariant::Outlined)
+                .show(ui, |ui| {
+                    ui.heading("Settings");
+                    ui.add_space(6.0);
+                    let d = &mut self.settings_draft;
+                    ui.label("OPDS server");
+                    Input::new("http://host:6060/api/v1/opds")
+                        .label("base_url")
+                        .width(360.0)
+                        .show(ui, &mut d.opds.base_url);
+                    ui.horizontal(|ui| {
+                        Input::new("username")
+                            .label("username")
+                            .width(170.0)
+                            .show(ui, &mut d.opds.username);
+                        Input::new("password")
+                            .label("password")
+                            .password(true)
+                            .width(170.0)
+                            .show(ui, &mut d.opds.password);
+                    });
+                    ui.add_space(10.0);
+                    ui.label("Crosspoint device");
+                    ui.horizontal(|ui| {
+                        Input::new("manual_host")
+                            .label("manual_host (discovery fallback)")
+                            .width(210.0)
+                            .show(ui, &mut d.device.manual_host);
+                        Input::new("/Books")
+                            .label("upload_dir")
+                            .width(110.0)
+                            .show(ui, &mut d.device.upload_dir);
+                    });
+                    ui.add_space(10.0);
+                    ui.label("Paths");
+                    Input::new("$HOME/.cache/xtesync")
+                        .label("staging_dir")
+                        .width(360.0)
+                        .show(ui, &mut d.paths.staging_dir);
+                    ui.add_space(10.0);
+                    ui.label("Theme");
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(d.gui.theme == "dark", "dark").clicked() {
+                            d.gui.theme = "dark".to_string();
+                        }
+                        if ui
+                            .selectable_label(d.gui.theme == "light", "light")
+                            .clicked()
+                        {
+                            d.gui.theme = "light".to_string();
+                        }
+                    });
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if Button::new("Save")
+                            .size(ButtonSize::Small)
+                            .show(ui)
+                            .clicked()
+                        {
+                            return ModalAction::Save;
+                        }
+                        if Button::new("Cancel")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Small)
+                            .show(ui)
+                            .clicked()
+                        {
+                            return ModalAction::Cancel;
+                        }
+                        ModalAction::Stay
+                    })
+                });
+            (inner.inner, inner.response.rect)
+        });
+        let (inner, card_rect) = outcome.inner;
+        let action = inner.inner;
+        match action {
+            ModalAction::Save => {
+                self.cfg = self.settings_draft.clone();
+                // Persist on the UI thread: closing the app right after Save must not lose the
+                // write queued to the worker's runtime.
+                if let Err(e) = self.cfg.save() {
+                    self.status_line = format!("saving settings failed: {e}");
+                }
+                self.settings_open = false;
+                self.send(Cmd::ApplyConfig(self.cfg.clone()));
+                self.send(Cmd::LoadRoot);
+                self.send(Cmd::RefreshDevice);
+            }
+            ModalAction::Cancel => {
+                self.settings_draft = self.cfg.clone();
+                self.settings_open = false;
+            }
+            ModalAction::Stay => {
+                // The modal backdrop covers the whole window, so a click inside the card
+                // (typing in a field) must not close it; only a click outside or Escape does.
+                // The click that opened the modal reports a click outside the card, so the
+                // opening frame and its release frame are ignored.
+                let opened = self.settings_opened_frame;
+                let settled = self.frame > opened + 1;
+                let clicked_outside = ctx.input(|i| {
+                    i.pointer.any_click()
+                        && !card_rect.contains(i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO))
+                });
+                let escape =
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                if settled && (clicked_outside || escape) {
+                    self.settings_draft = self.cfg.clone();
+                    self.settings_open = false;
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, ctx: &Context) {
-        ctx.set_armas_theme(Theme::dark());
+        self.frame += 1;
+        // `set_armas_theme` only styles arms widgets; panel backgrounds come from egui
+        // `Visuals`, so both are switched together.
+        if self.cfg.dark_theme() {
+            ctx.set_armas_theme(Theme::dark());
+            ctx.set_visuals(egui::Visuals::dark());
+        } else {
+            ctx.set_armas_theme(Theme::light());
+            ctx.set_visuals(egui::Visuals::light());
+        }
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("xtesync");
+                ui.add_space(16.0);
+                if Button::new("Settings")
+                    .size(ButtonSize::Small)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.settings_draft = self.cfg.clone();
+                    self.settings_open = true;
+                    self.settings_opened_frame = self.frame;
+                }
+            });
+        });
         SidePanel::left("nav")
             .exact_width(260.0)
             .show(ctx, |ui| self.render_nav(ui));
@@ -343,6 +688,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(self.status_line.clone());
         });
+        self.render_settings(ctx);
         self.toasts.show(ctx);
     }
 }
@@ -369,8 +715,14 @@ pub struct WorkerState {
 }
 
 /// Runs the command worker: OPDS + device clients against the configured servers.
-pub async fn worker(cfg: Config, mut rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Ev>) {
-    let opds = match OpdsClient::new(&cfg.opds) {
+pub async fn worker(
+    cfg: Config,
+    targets: Vec<SocketAddr>,
+    mut rx: mpsc::Receiver<Cmd>,
+    tx: mpsc::Sender<Ev>,
+) {
+    let mut cfg = cfg;
+    let mut opds = match OpdsClient::new(&cfg.opds) {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(Ev::Error(e.to_string())).await;
@@ -379,10 +731,27 @@ pub async fn worker(cfg: Config, mut rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<E
     };
     let mut state = WorkerState::default();
     while let Some(cmd) = rx.recv().await {
-        let ev = run(&cfg, &opds, &mut state, cmd).await;
+        let ev = run(&mut cfg, &targets, &mut opds, &mut state, cmd).await;
         if tx.send(ev).await.is_err() {
             break;
         }
+    }
+}
+
+/// Builds `Ev::Feed` from a fetched feed: its URL, paging links, and the advertised totals.
+fn feed_event(title: String, url: &url::Url, feed: crate::opds::Feed) -> Ev {
+    let next = feed.page_link("next").map(|l| l.href.clone());
+    let prev = feed.page_link("prev").map(|l| l.href.clone());
+    let total = feed.total;
+    let per_page = feed.per_page;
+    Ev::Feed {
+        title,
+        url: url.as_str().to_string(),
+        books: feed.entries,
+        next,
+        prev,
+        total,
+        per_page,
     }
 }
 
@@ -394,7 +763,13 @@ fn join_device_path(dir: &str, name: &str) -> String {
     }
 }
 
-async fn run(cfg: &Config, opds: &OpdsClient, state: &mut WorkerState, cmd: Cmd) -> Ev {
+async fn run(
+    cfg: &mut Config,
+    targets: &[SocketAddr],
+    opds: &mut OpdsClient,
+    state: &mut WorkerState,
+    cmd: Cmd,
+) -> Ev {
     match cmd {
         Cmd::LoadRoot => match opds.browse().await {
             Ok((nav, shelves)) => Ev::Root { nav, shelves },
@@ -404,22 +779,16 @@ async fn run(cfg: &Config, opds: &OpdsClient, state: &mut WorkerState, cmd: Cmd)
             Ok(u) => match opds.feed(&u).await {
                 Ok(feed) => {
                     state.books = feed.entries.clone();
-                    Ev::Feed {
-                        title,
-                        books: feed.entries,
-                    }
+                    feed_event(title, &u, feed)
                 }
                 Err(e) => Ev::Error(e.to_string()),
             },
             Err(e) => Ev::Error(format!("bad feed url {url}: {e}")),
         },
         Cmd::Search(q) => match opds.search(&q).await {
-            Ok(feed) => {
+            Ok((u, feed)) => {
                 state.books = feed.entries.clone();
-                Ev::Feed {
-                    title: format!("Search: {q}"),
-                    books: feed.entries,
-                }
+                feed_event(format!("Search: {q}"), &u, feed)
             }
             Err(e) => Ev::Error(e.to_string()),
         },
@@ -432,23 +801,38 @@ async fn run(cfg: &Config, opds: &OpdsClient, state: &mut WorkerState, cmd: Cmd)
                 Err(e) => Ev::Error(format!("download of {} failed: {e}", entry.title)),
             }
         }
-        Cmd::UploadBook(i) => {
+        Cmd::UploadBooks(idxs) => {
             let Some(client) = state.client.as_ref() else {
                 return Ev::Warn("no device resolved".to_string());
             };
-            let Some(entry) = state.books.get(i).cloned() else {
-                return Ev::Warn(format!("no book at index {i}"));
-            };
-            let Some(name) = entry.download_name() else {
-                return Ev::Warn("book has no filename".to_string());
-            };
-            let local = cfg.staging_dir().join(&name);
-            if !local.is_file() {
-                return Ev::Warn(format!("{name} is not downloaded yet"));
+            if idxs.is_empty() {
+                return Ev::Warn("no books selected".to_string());
             }
-            match client.upload(&local, &cfg.device.upload_dir, true).await {
-                Ok(msg) => Ev::Info(format!("uploaded {name}: {msg}")),
-                Err(e) => Ev::Error(format!("upload of {name} failed: {e}")),
+            let mut done: Vec<String> = Vec::new();
+            let mut fails: Vec<String> = Vec::new();
+            for i in idxs {
+                let Some(entry) = state.books.get(i).cloned() else {
+                    fails.push(format!("no book at index {i}"));
+                    continue;
+                };
+                let Some(name) = entry.download_name() else {
+                    fails.push(format!("{} has no filename", entry.title));
+                    continue;
+                };
+                let local = cfg.staging_dir().join(&name);
+                if !local.is_file() {
+                    fails.push(format!("{name} is not downloaded yet"));
+                    continue;
+                }
+                match client.upload(&local, &cfg.device.upload_dir, true).await {
+                    Ok(msg) => done.push(format!("{name} ({msg})")),
+                    Err(e) => fails.push(format!("upload of {name} failed: {e}")),
+                }
+            }
+            match (done.len(), fails.len()) {
+                (n, 0) => Ev::Info(format!("uploaded {n} books: {}", done.join(", "))),
+                (0, _) => Ev::Error(fails.join("; ")),
+                (n, f) => Ev::Warn(format!("{n} uploaded, {f} failed: {}", fails.join("; "))),
             }
         }
         Cmd::RefreshDevice => {
@@ -515,6 +899,22 @@ async fn run(cfg: &Config, opds: &OpdsClient, state: &mut WorkerState, cmd: Cmd)
                     Err(e) => Ev::Error(e.to_string()),
                 },
                 Err(e) => Ev::Error(e.to_string()),
+            }
+        }
+        Cmd::ApplyConfig(new_cfg) => {
+            *cfg = new_cfg;
+            match OpdsClient::new(&cfg.opds) {
+                Ok(c) => *opds = c,
+                Err(e) => return Ev::Error(format!("settings: {e}")),
+            }
+            match cfg.save() {
+                Ok(()) => {
+                    let path = Config::file_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "config file".to_string());
+                    Ev::Info(format!("settings saved to {path}"))
+                }
+                Err(e) => Ev::Error(format!("saving settings failed: {e}")),
             }
         }
     }

@@ -93,6 +93,20 @@ impl Entry {
         }
         Some(format!("{title}.{ext}"))
     }
+
+    /// A container entry (shelf, author list, series, …): it points at a sub-feed and
+    /// offers no file. Books keep their acquisition link, so acquisition wins.
+    pub fn container_link(&self) -> Option<&Link> {
+        if self.acquisition().is_some() {
+            return None;
+        }
+        self.links.iter().find(|l| l.is_navigation())
+    }
+
+    /// The sub-feed to open for a container entry.
+    pub fn open_url(&self) -> Option<String> {
+        self.container_link().map(|l| l.href.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -101,6 +115,9 @@ pub struct Feed {
     pub title: String,
     pub links: Vec<Link>,
     pub entries: Vec<Entry>,
+    /// Feed-level OpenSearch `totalResults` / `itemsPerPage`, when advertised.
+    pub total: Option<usize>,
+    pub per_page: Option<usize>,
 }
 
 impl Feed {
@@ -166,6 +183,13 @@ impl Feed {
     pub fn search_link(&self) -> Option<&Link> {
         self.links.iter().find(|l| l.is_search())
     }
+
+    /// `rel="next"` / `rel="prev"` paging links; the app follows the URLs the feed advertises.
+    pub fn page_link(&self, rel: &str) -> Option<&Link> {
+        self.links
+            .iter()
+            .find(|l| l.rel == rel && l.is_navigation())
+    }
 }
 
 /// A navigable destination: a title to show and the feed to fetch.
@@ -189,6 +213,8 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
         title: String::new(),
         links: Vec::new(),
         entries: Vec::new(),
+        total: None,
+        per_page: None,
     };
     // Text accumulation keyed by the element we are inside.
     let mut text = String::new();
@@ -274,9 +300,16 @@ pub fn parse_feed(xml: &str) -> Result<Feed> {
                         }
                     }
                     b"totalResults" => {
+                        let n = text.trim().parse().ok();
                         if let Some(e) = &mut entry {
-                            let n = text.trim().parse().ok();
                             e.num_entries = n;
+                        } else {
+                            feed.total = n;
+                        }
+                    }
+                    b"itemsPerPage" => {
+                        if !inside_entry {
+                            feed.per_page = text.trim().parse().ok();
                         }
                     }
                     b"name" => in_author_name = false,
@@ -492,7 +525,8 @@ impl OpdsClient {
 
     /// Runs a server-side search using the OpenSearch template the root advertises.
     /// Falls back to appending `?query=...` when no template is advertised.
-    pub async fn search(&self, query: &str) -> Result<Feed> {
+    /// Returns the searched URL (the crumb) with the parsed feed.
+    pub async fn search(&self, query: &str) -> Result<(Url, Feed)> {
         let root = self.root().await?;
         let template = self.search_template(&root).await?;
         let url = match template {
@@ -506,7 +540,7 @@ impl OpdsClient {
                 url
             }
         };
-        self.feed(&url).await
+        Ok((url.clone(), self.feed(&url).await?))
     }
 
     /// Template URL for server-side search: the `rel="search"` href when it is itself a

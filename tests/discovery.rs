@@ -45,10 +45,29 @@ async fn discovery_times_out_when_nothing_answers() {
 }
 
 #[tokio::test]
+async fn discovered_device_beats_manual_host() {
+    let tmp = mock_sd_root();
+    let dev = start_mock_device(tmp.path().to_path_buf(), "mockx4", 81, false)
+        .await
+        .expect("mock device");
+    let mut cfg = Config::default();
+    cfg.device.manual_host = "192.168.4.1".to_string();
+    let targets = [SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
+    let r = resolve_device(&cfg, &targets, Duration::from_millis(1000))
+        .await
+        .expect("resolve");
+    assert_eq!(r.via, Via::Discovery);
+    assert_eq!(r.host, "127.0.0.1");
+    assert_eq!(r.ws_port, 81);
+}
+
+#[tokio::test]
 async fn manual_host_is_used_when_discovery_finds_nothing() {
     let mut cfg = Config::default();
     cfg.device.manual_host = "192.168.4.1".to_string();
-    let r = resolve_device(&cfg, Duration::from_millis(200))
+    // Loopback target: no listener, so discovery cannot reach a real LAN device.
+    let targets = [SocketAddr::from(([127, 0, 0, 1], 59999))];
+    let r = resolve_device(&cfg, &targets, Duration::from_millis(200))
         .await
         .expect("resolve");
     assert_eq!(r.via, Via::Manual);
@@ -59,7 +78,8 @@ async fn manual_host_is_used_when_discovery_finds_nothing() {
 #[tokio::test]
 async fn resolve_fails_without_device_or_manual_host() {
     let cfg = Config::default();
-    let err = resolve_device(&cfg, Duration::from_millis(200))
+    let targets = [SocketAddr::from(([127, 0, 0, 1], 59999))];
+    let err = resolve_device(&cfg, &targets, Duration::from_millis(200))
         .await
         .expect_err("must fail");
     assert!(err.to_string().contains("manual_host"), "{err}");

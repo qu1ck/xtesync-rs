@@ -227,8 +227,8 @@ async fn mock_catalog_matches_the_real_server() {
         norm(&mock_tpl),
         real_tpl.contains("{searchTerms}") && mock_tpl.contains("{searchTerms}"),
     );
-    let real_hits = real.search("dune").await.expect("real search");
-    let mock_hits = mock.search("dune").await.expect("mock search");
+    let real_hits = real.search("dune").await.expect("real search").1;
+    let mock_hits = mock.search("dune").await.expect("mock search").1;
     rep.check(
         "search.entries",
         entry_shape(&real_hits.entries),

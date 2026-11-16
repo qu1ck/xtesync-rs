@@ -8,7 +8,6 @@ use std::time::Duration;
 use xtesync::app::{App, worker};
 use xtesync::config::{Config, OpdsConfig};
 use xtesync::device::DeviceClient;
-use xtesync::discovery::discover;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 use xtesync::opds::OpdsClient;
 
@@ -28,8 +27,10 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--smoke") {
         return rt.block_on(smoke());
     }
-
-    let mut cfg = Config::load()?;
+    if args.iter().any(|a| a == "--discover") {
+        return rt.block_on(discover_cli());
+    }
+    let mut cfg = Config::load_or_create()?;
     if let Some(host) = flag(&args, "--device") {
         cfg.device.manual_host = host;
     }
@@ -45,7 +46,13 @@ fn main() -> Result<()> {
 
     let (tx_cmd, rx_cmd) = tokio::sync::mpsc::channel::<xtesync::app::Cmd>(32);
     let (tx_ev, rx_ev) = tokio::sync::mpsc::channel::<xtesync::app::Ev>(32);
-    rt.spawn(worker(cfg.clone(), rx_cmd, tx_ev));
+    rt.spawn(worker(
+        cfg.clone(),
+        broadcast_targets(DISCOVERY_PORT),
+        rx_cmd,
+        tx_ev,
+    ));
+    let app_cfg = cfg.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
         ..Default::default()
@@ -54,11 +61,37 @@ fn main() -> Result<()> {
         "xtesync",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_armas_theme(armas::prelude::Theme::dark());
-            Ok(Box::new(App::new(tx_cmd, rx_ev)))
+            cc.egui_ctx.set_armas_theme(if app_cfg.dark_theme() {
+                armas::prelude::Theme::dark()
+            } else {
+                armas::prelude::Theme::light()
+            });
+            Ok(Box::new(App::new(tx_cmd, rx_ev, app_cfg)))
         }),
     )
     .map_err(|e| anyhow!("eframe failed: {e}"))?;
+    Ok(())
+}
+
+/// Prints every Crosspoint device that answers UDP `hello` on the discovery port.
+async fn discover_cli() -> Result<()> {
+    let found = xtesync::discovery::discover(
+        &xtesync::discovery::broadcast_targets(xtesync::discovery::DISCOVERY_PORT),
+        Duration::from_secs(3),
+    )
+    .await?;
+    for d in &found {
+        println!(
+            "discovered ip={} hostname={} ws_port={}",
+            d.ip, d.hostname, d.ws_port
+        );
+    }
+    if found.is_empty() {
+        println!(
+            "no Crosspoint device answered UDP hello on port {}",
+            xtesync::discovery::DISCOVERY_PORT
+        );
+    }
     Ok(())
 }
 
@@ -126,7 +159,7 @@ async fn smoke() -> Result<()> {
         nav.len(),
         shelves.iter().map(|s| s.title.clone()).collect::<Vec<_>>()
     );
-    let hits = opds.search("dune").await?;
+    let hits = opds.search("dune").await?.1;
     let first = hits.entries.first().context("search found no book")?;
     println!(
         "search dune: {} hits, first {}",
