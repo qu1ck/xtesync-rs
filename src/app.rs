@@ -252,6 +252,9 @@ impl App {
                 self.selected_books.clear();
                 self.next_page = next;
                 self.prev_page = prev;
+                // The active page follows the feed's own URL: a breadcrumb back to page N
+                // of a feed restores page N, not the page-1 reset the click applied.
+                self.page = page_in_url(&url).unwrap_or(1);
                 // The first next link pins the page-link template: its page parameter
                 // says which page the link points at, so any page is reachable from it.
                 if self.first_next.is_none() {
@@ -269,7 +272,6 @@ impl App {
                             title: self.feed_title.clone(),
                             url,
                         });
-                        self.page = 1;
                     }
                 }
                 self.status_line = format!("{} books", self.books.len());
@@ -1025,6 +1027,16 @@ pub fn page_link(next: &str, from: usize, n: usize) -> Option<String> {
         .collect();
     u.set_query(Some(&parts.join("&")));
     Some(u.to_string())
+}
+
+/// The page a feed URL asks for: its numeric `page` query parameter, when present.
+pub fn page_in_url(url: &str) -> Option<usize> {
+    let u = url::Url::parse(url).ok()?;
+    u.query()?
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "page")
+        .and_then(|(_, v)| v.parse::<usize>().ok())
 }
 
 fn join_device_path(dir: &str, name: &str) -> String {

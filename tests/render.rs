@@ -645,6 +645,80 @@ fn author_feed_pagination_uses_the_author_links() {
 }
 
 #[test]
+fn breadcrumb_back_restores_the_page_of_that_feed() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
+    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    let authors5 = "http://opds.local/authors?page=5&size=50";
+    let authors6 = "http://opds.local/authors?page=6&size=50";
+    let authors4 = "http://opds.local/authors?page=4&size=50";
+    app.apply_event(Ev::Feed {
+        title: "Authors".to_string(),
+        url: authors5.to_string(),
+        books: vec![author_entry("Frank Herbert"), author_entry("Andy Weir")],
+        next: Some(authors6.to_string()),
+        prev: Some(authors4.to_string()),
+        total: Some(6200),
+        per_page: Some(50),
+    });
+    assert_eq!(app.page, 5, "the page counter follows the feed URL");
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Open").expect("Open button painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, .. } => {
+            assert_eq!(url, "http://opds.local/catalog?author=Frank Herbert");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    app.apply_event(Ev::Feed {
+        title: "Frank Herbert".to_string(),
+        url: "http://opds.local/catalog?author=Frank Herbert&page=1&size=50".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: None,
+        prev: None,
+        total: Some(1),
+        per_page: Some(50),
+    });
+    let out2 = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out2, "Authors").expect("Authors crumb painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, .. } => {
+            assert_eq!(url, authors5, "the breadcrumb reopens page 5's URL");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    app.apply_event(Ev::Feed {
+        title: "Authors".to_string(),
+        url: authors5.to_string(),
+        books: vec![author_entry("Frank Herbert"), author_entry("Andy Weir")],
+        next: Some(authors6.to_string()),
+        prev: Some(authors4.to_string()),
+        total: Some(6200),
+        per_page: Some(50),
+    });
+    assert_eq!(
+        app.page, 5,
+        "Pagination marks page 5 active, matching the content"
+    );
+    let out3 = render(&ctx, &mut app, 2);
+    assert!(
+        text_center(&out3, "5").is_some(),
+        "page 5 sits in the painted page window"
+    );
+}
+
+#[test]
 fn clicking_a_breadcrumb_reopens_that_feed() {
     let (tx, mut rx) = mpsc::channel(16);
     let (_ev_tx, ev_rx) = mpsc::channel(8);
