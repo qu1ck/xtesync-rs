@@ -1153,6 +1153,89 @@ fn trunk_columns_survive_their_last_child_rows() {
 }
 
 #[test]
+fn trunk_stops_at_the_last_child_row() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.apply_event(Ev::DeviceFiles {
+        path: "/".to_string(),
+        files: vec![dev_dir("Alpha"), dev_dir("Beta")],
+    });
+    app.apply_event(Ev::DeviceFiles {
+        path: "/Alpha".to_string(),
+        files: vec![dev_file("x.epub"), dev_file("y.epub")],
+    });
+    app.apply_event(Ev::DeviceFiles {
+        path: "/Beta".to_string(),
+        files: vec![dev_file("p.epub"), dev_file("q.epub"), dev_file("z.epub")],
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let (root, _rs) = text_pos(&out, "/").expect("root row painted");
+    let (p, s) = text_pos(&out, "Alpha").expect("Alpha row painted");
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    assert_eq!(recv_cmd(&mut rx), Cmd::DeviceList("/Alpha".to_string()));
+    // Alpha expanding shifts Beta's row down.
+    let out = render(&ctx, &mut app, 3);
+    let (p, s) = text_pos(&out, "Beta").expect("Beta row painted");
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    assert_eq!(recv_cmd(&mut rx), Cmd::DeviceList("/Beta".to_string()));
+    let out = render(&ctx, &mut app, 3);
+
+    let dots: Vec<egui::Pos2> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Circle(c) if c.radius < 1.0 => Some(c.center),
+            _ => None,
+        })
+        .collect();
+
+    let root_trunk = root.x - 11.0;
+    let alpha_trunk = text_pos(&out, "Alpha").expect("Alpha row painted").0.x - 11.0;
+
+    // Alpha's trunk ends at its last child, y.epub.
+    let (yl, ys) = text_pos(&out, "y.epub").expect("y.epub row painted");
+    let y_mid = yl.y + ys.y / 2.0;
+    let in_y: Vec<f32> = dots
+        .iter()
+        .filter(|d| (d.x - alpha_trunk).abs() < 0.6 && (d.y - y_mid).abs() < 12.0)
+        .map(|d| d.y)
+        .collect();
+    assert!(
+        in_y.iter().all(|d| *d <= y_mid + 1.0),
+        "Alpha's trunk runs past y.epub: {in_y:?}"
+    );
+
+    // The root trunk keeps running through Beta's non-last children.
+    for name in ["p.epub", "q.epub"] {
+        let (p, s) = text_pos(&out, name).expect("{name} row painted");
+        let mid = p.y + s.y / 2.0;
+        assert!(
+            dots.iter().any(|d| {
+                (d.x - root_trunk).abs() < 0.6 && d.y >= mid + 4.0 && d.y <= mid + 13.0
+            }),
+            "the root trunk stops early in the {name} row band"
+        );
+    }
+
+    // ... and ends at z.epub, the last row of the root's subtree.
+    let (z, zs) = text_pos(&out, "z.epub").expect("z.epub row painted");
+    let z_mid = z.y + zs.y / 2.0;
+    let in_z: Vec<f32> = dots
+        .iter()
+        .filter(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0)
+        .map(|d| d.y)
+        .collect();
+    assert!(
+        in_z.iter().all(|d| *d <= z_mid + 1.0),
+        "the root trunk runs past the last row: {in_z:?}"
+    );
+}
+
+#[test]
 fn expand_box_click_fetches_the_folder_children() {
     let (tx, mut rx) = mpsc::channel(16);
     let (_ev_tx, ev_rx) = mpsc::channel(8);

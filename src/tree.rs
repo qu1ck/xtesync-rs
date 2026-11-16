@@ -61,6 +61,9 @@ struct ShowLevelParams<'a> {
     parent: Option<&'a PathBuf>,
     width: f32,
     depth: usize,
+    /// True when this row sits in the all-last-children chain from the root, i.e. it
+    /// is the last row of every ancestor folder that is itself a last child.
+    tail: bool,
     selected: &'a mut Option<PathBuf>,
     toggled: &'a mut Option<PathBuf>,
     theme: &'a Theme,
@@ -71,6 +74,7 @@ struct ShowItemParams<'a> {
     width: f32,
     depth: usize,
     is_last: bool,
+    tail: bool,
     selected: &'a mut Option<PathBuf>,
     toggled: &'a mut Option<PathBuf>,
     theme: &'a Theme,
@@ -193,6 +197,7 @@ impl TreeView {
                         parent: None,
                         width,
                         depth: 0,
+                        tail: true,
                         selected: &mut selected_this_frame,
                         toggled: &mut toggled_this_frame,
                         theme: &theme,
@@ -222,6 +227,7 @@ impl TreeView {
                 width: params.width,
                 depth: params.depth,
                 is_last,
+                tail: params.tail,
                 selected: params.selected,
                 toggled: params.toggled,
                 theme: params.theme,
@@ -231,10 +237,14 @@ impl TreeView {
 
             if is_expanded {
                 let path = item.path.clone();
+                // A child stays in the all-last-children chain only if its parent was
+                // in it and the child is the last child; that chain is where the
+                // trunks of the last-child folders end.
                 let nested_params = ShowLevelParams {
                     parent: Some(&path),
                     width: params.width,
                     depth: params.depth + 1,
+                    tail: params.tail && is_last,
                     selected: params.selected,
                     toggled: params.toggled,
                     theme: params.theme,
@@ -264,28 +274,34 @@ impl TreeView {
                 let line_color = params.theme.muted_foreground();
                 let mid_y = prefix_rect.center().y;
 
-                // Every row painted in the recursion sits inside every one of its
-                // ancestors' subtrees, so all the trunk columns of its prefix are
-                // drawn; an ancestor's `is_last` flag is irrelevant here and must not
-                // stop the line. (That flag only ended the trunk at the ancestor's own
-                // row, below.)
+                let is_open = params.item.is_directory && self.is_expanded(&params.item.path);
+                // A trunk column ends at this row's middle when the row is the last
+                // row of that folder's subtree: a last child that is not expanded,
+                // where `tail` marks the ancestors that are themselves last children.
                 for level in 0..params.depth {
                     let trunk_x =
                         prefix_rect.left() + level as f32 * INDENT_WIDTH + INDENT_WIDTH / 2.0;
+                    let last_here = params.is_last && (level == params.depth - 1 || params.tail);
+                    let bottom = if last_here && !is_open {
+                        mid_y
+                    } else {
+                        prefix_rect.bottom()
+                    };
                     self.dots(
                         ui,
                         &[
                             Pos2::new(trunk_x, prefix_rect.top()),
-                            Pos2::new(trunk_x, prefix_rect.bottom()),
+                            Pos2::new(trunk_x, bottom),
                         ],
                         line_color,
                     );
                 }
 
                 // The trunk of this row's level, stopping at the row's middle for the
-                // last child, then the axis-aligned stub into this row's box.
+                // last child that is not expanded, then the axis-aligned stub into
+                // this row's box.
                 let line_x = prefix_rect.right() - INDENT_WIDTH / 2.0;
-                let bottom = if params.is_last {
+                let bottom = if params.is_last && !is_open {
                     mid_y
                 } else {
                     prefix_rect.bottom()
