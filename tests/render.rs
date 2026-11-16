@@ -1066,6 +1066,93 @@ fn tree_trunks_center_under_their_parent_boxes() {
 }
 
 #[test]
+fn trunk_columns_survive_their_last_child_rows() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.apply_event(Ev::DeviceFiles {
+        path: "/".to_string(),
+        files: vec![dev_dir("Alpha"), dev_dir("Beta")],
+    });
+    app.apply_event(Ev::DeviceFiles {
+        path: "/Alpha".to_string(),
+        files: vec![dev_file("x.epub"), dev_file("y.epub")],
+    });
+    app.apply_event(Ev::DeviceFiles {
+        path: "/Beta".to_string(),
+        files: vec![dev_file("z.epub")],
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let (root, _rs) = text_pos(&out, "/").expect("root row painted");
+    let (p, s) = text_pos(&out, "Alpha").expect("Alpha row painted");
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::DeviceList("/Alpha".to_string()),
+        "Alpha's +/- box asks for its children"
+    );
+    // Alpha expanding shifts Beta's row down, so Beta's box is located in the frame
+    // that shows the expanded tree.
+    let out = render(&ctx, &mut app, 3);
+    let (p, s) = text_pos(&out, "Beta").expect("Beta row painted");
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::DeviceList("/Beta".to_string()),
+        "Beta's +/- box asks for its children"
+    );
+    let out = render(&ctx, &mut app, 3);
+
+    let dots: Vec<egui::Pos2> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Circle(c) if c.radius < 1.0 => Some(c.center),
+            _ => None,
+        })
+        .collect();
+
+    // The root's trunk is the only column at its level, so `is_last` was true for it:
+    // the line must still run through every descendant row.
+    let root_trunk = root.x - 11.0;
+    for name in ["Alpha", "x.epub", "y.epub", "Beta", "z.epub"] {
+        let (p, s) = text_pos(&out, name).expect("{name} row painted");
+        let mid = p.y + s.y / 2.0;
+        assert!(
+            dots.iter()
+                .any(|d| (d.x - root_trunk).abs() < 0.6 && (d.y - mid).abs() < 12.0),
+            "the root trunk is missing in the {name} row band"
+        );
+    }
+
+    // Each expanded folder's trunk reaches its last child row, and the child rows
+    // carry both columns: the root trunk and their own parent's.
+    let alpha = text_pos(&out, "Alpha").expect("Alpha row painted");
+    let alpha_trunk = alpha.0.x - 11.0;
+    for name in ["x.epub", "y.epub"] {
+        let (p, s) = text_pos(&out, name).expect("{name} row painted");
+        let mid = p.y + s.y / 2.0;
+        assert!(
+            dots.iter()
+                .any(|d| (d.x - alpha_trunk).abs() < 0.6 && (d.y - mid).abs() < 12.0),
+            "the Alpha trunk is missing in the {name} row band"
+        );
+    }
+    let beta = text_pos(&out, "Beta").expect("Beta row painted");
+    let beta_trunk = beta.0.x - 11.0;
+    let z = text_pos(&out, "z.epub").expect("z.epub row painted");
+    let z_mid = z.0.y + z.1.y / 2.0;
+    assert!(
+        dots.iter()
+            .any(|d| (d.x - beta_trunk).abs() < 0.6 && (d.y - z_mid).abs() < 12.0),
+        "the Beta trunk is missing in the z.epub row band"
+    );
+}
+
+#[test]
 fn expand_box_click_fetches_the_folder_children() {
     let (tx, mut rx) = mpsc::channel(16);
     let (_ev_tx, ev_rx) = mpsc::channel(8);
