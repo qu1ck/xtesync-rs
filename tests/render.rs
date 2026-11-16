@@ -1136,6 +1136,10 @@ fn trunk_columns_survive_their_last_child_rows() {
         .map(|d| d.y)
         .collect();
     assert!(
+        !in_beta.is_empty(),
+        "the root trunk is missing in the Beta row band"
+    );
+    assert!(
         in_beta.iter().all(|d| *d <= beta_mid + 1.0),
         "the root trunk runs past Beta: {in_beta:?}"
     );
@@ -1279,6 +1283,7 @@ fn trunk_stops_at_the_last_child_row() {
         .collect();
     assert!(
         !in_z.is_empty(),
+        "the Beta trunk is missing in the z.epub row band"
     );
     assert!(
         in_z.iter().all(|d| *d <= z_mid + 1.0),
