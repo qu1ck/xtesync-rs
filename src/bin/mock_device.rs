@@ -34,10 +34,11 @@ async fn main() -> Result<()> {
         None => 81,
     };
     let show_hidden = args.iter().any(|a| a == "--show-hidden");
-    // --addr is the interface the mock listens on, for manual tests against a real
-    // app on the LAN. HTTP binds to `--addr`:`--ws-port` (the port the discovery
-    // reply advertises), UDP to `--addr`:`--udp-port`; without --addr both bind
-    // loopback with ephemeral ports, the test default.
+    // --addr is the interface the mock serves HTTP on, for manual tests against a
+    // real app on the LAN. HTTP binds to `--addr`:`--ws-port` (the port the
+    // discovery reply advertises). UDP always binds the wildcard address: the
+    // kernel only delivers broadcast packets to sockets bound to 0.0.0.0, so
+    // binding the LAN address would leave discovery broadcasts unread.
     let addr: IpAddr = match flag(&args, "--addr") {
         Some(s) => s.parse().context("--addr must be an IP address")?,
         None => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -49,7 +50,7 @@ async fn main() -> Result<()> {
     let (http_bind, udp_bind) = if args.iter().any(|a| a == "--addr") {
         (
             SocketAddr::new(addr, ws_port),
-            SocketAddr::new(addr, udp_port),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), udp_port),
         )
     } else {
         (xtesync::mock::mock_bind(), xtesync::mock::mock_bind())
