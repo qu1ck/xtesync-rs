@@ -160,6 +160,15 @@ impl App {
         }
     }
 
+    /// A top-level action (nav link, shelf, search) starts a fresh trail: the incoming
+    /// feed becomes the tip, so the trail never keeps feeds from an unrelated branch.
+    pub fn restart_trail(&mut self) {
+        self.crumbs.clear();
+        self.page = 1;
+        self.next_page = None;
+        self.prev_page = None;
+    }
+
     /// Pulls every queued event into the app state; returns the number drained so
     /// the frame loop repaints while events are arriving. Pure state update, so
     /// tests can drive it without a window.
@@ -273,6 +282,7 @@ impl App {
                 .width(width)
                 .show(ui, &mut self.query);
             if Button::new("Go").size(ButtonSize::Small).show(ui).clicked() {
+                self.restart_trail();
                 self.send(Cmd::Search(self.query.clone()));
             }
         });
@@ -286,6 +296,7 @@ impl App {
                 for item in self.nav.clone() {
                     let active = self.feed_title == item.title;
                     if ui.selectable_label(active, item.title.clone()).clicked() {
+                        self.restart_trail();
                         self.send(Cmd::OpenFeed {
                             url: item.href.clone(),
                             title: item.title.clone(),
@@ -297,6 +308,7 @@ impl App {
                 for shelf in self.shelves.clone() {
                     let active = self.feed_title == shelf.title;
                     if ui.selectable_label(active, shelf.title.clone()).clicked() {
+                        self.restart_trail();
                         self.send(Cmd::OpenFeed {
                             url: shelf.href.clone(),
                             title: shelf.title.clone(),

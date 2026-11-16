@@ -523,3 +523,63 @@ fn upload_button_sends_every_ticked_book() {
     );
     assert_eq!(rx.try_recv().expect("upload"), Cmd::UploadBooks(vec![0, 2]));
 }
+
+#[test]
+fn nav_link_clicks_replace_the_breadcrumb_trail() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.apply_event(Ev::Root {
+        nav: vec![Nav {
+            title: "All books".to_string(),
+            href: "http://opds.local/books".to_string(),
+        }],
+        shelves: vec![Shelf {
+            title: "Sci-Fi".to_string(),
+            href: "http://opds.local/shelf/1".to_string(),
+        }],
+    });
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(app.crumbs.len(), 1, "the shelf feed opens the trail");
+
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "All books").expect("nav entry painted"),
+    );
+    match rx.try_recv().expect("nav open") {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/books");
+            assert_eq!(title, "All books");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    assert!(app.crumbs.is_empty(), "the click resets the trail");
+    app.apply_event(Ev::Feed {
+        title: "All books".to_string(),
+        url: "http://opds.local/books".to_string(),
+        books: vec![book("Neuromancer", "William Gibson")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(
+        app.crumbs.len(),
+        1,
+        "a top-level feed replaces the trail, it does not append"
+    );
+    assert_eq!(app.crumbs[0].title, "All books");
+}
