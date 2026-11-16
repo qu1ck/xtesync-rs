@@ -76,8 +76,7 @@ pub fn html_segments(html: &str) -> Vec<Seg> {
     }
 
     while let Some(pos) = rest.find('<') {
-        let chunk = decode_entities(&rest[..pos]);
-        text.push_str(&chunk);
+        push_text!(&rest[..pos]);
         rest = &rest[pos + 1..];
         let tag_end = match rest.find('>') {
             Some(e) => e,
