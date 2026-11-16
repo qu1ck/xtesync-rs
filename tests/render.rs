@@ -141,6 +141,7 @@ fn three_panes_show_navigation_books_and_device() {
         books: vec![
             book("Dune", "Frank Herbert"),
             book("Neuromancer", "William Gibson"),
+            book("Foundation", "Isaac Asimov"),
         ],
         next: None,
         prev: None,
@@ -883,6 +884,100 @@ fn expand_box_click_fetches_the_folder_children() {
         Cmd::DeviceList("/Books".to_string()),
         "the +/- box asks the worker for the folder's children"
     );
+}
+
+#[test]
+fn new_folder_button_opens_the_name_prompt() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    device_root(&mut app);
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "New folder").expect("new folder button painted"),
+    );
+    assert!(app.new_folder_open, "the prompt opened");
+    assert_eq!(
+        app.new_folder_parent, "/Books",
+        "the prompt targets the upload destination"
+    );
+    assert!(
+        text_pos(&render(&ctx, &mut app, 3), "New folder in /Books").is_some(),
+        "the prompt shows its parent and asks for a name"
+    );
+    assert!(rx.try_recv().is_err(), "opening the prompt sends nothing");
+}
+
+#[test]
+fn create_sends_mkdir_for_the_typed_name() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.new_folder_parent = "/Books".to_string();
+    app.new_folder_open = true;
+    app.new_folder_name = "Series".to_string();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Create").expect("create button painted"),
+    );
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::DeviceMkdir("/Books".to_string(), "Series".to_string()),
+        "Create sends the mkdir for the typed name"
+    );
+    assert!(!app.new_folder_open, "the prompt closes on Create");
+}
+
+#[test]
+fn blank_folder_name_never_reaches_the_device() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.new_folder_parent = "/Books".to_string();
+    app.new_folder_open = true;
+    app.new_folder_name = "   ".to_string();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Create").expect("create button painted"),
+    );
+    assert_eq!(app.status_line, "folder name is empty");
+    assert!(rx.try_recv().is_err(), "a blank name is rejected locally");
+}
+
+#[test]
+fn folder_name_with_a_slash_is_rejected_locally() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    rx.try_recv().expect("startup 1");
+    rx.try_recv().expect("startup 2");
+    app.new_folder_parent = "/Books".to_string();
+    app.new_folder_open = true;
+    app.new_folder_name = "a/b".to_string();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Create").expect("create button painted"),
+    );
+    assert_eq!(app.status_line, "folder name must not contain /");
+    assert!(rx.try_recv().is_err(), "a nested name is rejected locally");
 }
 
 #[test]

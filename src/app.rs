@@ -41,6 +41,8 @@ pub enum Cmd {
     /// Download / delete one device file by its full device path.
     DeviceDownload(String),
     DeviceDelete(String),
+    /// Create a folder named `name` inside `parent` on the device.
+    DeviceMkdir(String, String),
     /// Persist `cfg` to the config file and rebuild the OPDS client from it.
     ApplyConfig(Config),
 }
@@ -107,6 +109,12 @@ pub struct App {
     /// Frame in which the modal was opened; the backdrop/Escape check skips the opening
     /// frame so the click that opened the modal does not close it.
     pub settings_opened_frame: usize,
+    /// New-folder prompt: the parent folder on the device, the typed name, and the
+    /// opening frame, so the backdrop/Escape check ignores the click that opened it.
+    pub new_folder_open: bool,
+    pub new_folder_name: String,
+    pub new_folder_parent: String,
+    pub new_folder_opened_frame: usize,
     pub nav: Vec<Nav>,
     pub shelves: Vec<Shelf>,
     pub feed_title: String,
@@ -163,6 +171,10 @@ impl App {
             settings_draft: cfg,
             settings_open: false,
             settings_opened_frame: 0,
+            new_folder_open: false,
+            new_folder_name: String::new(),
+            new_folder_parent: String::new(),
+            new_folder_opened_frame: 0,
             frame: 0,
             nav: Vec::new(),
             shelves: Vec::new(),
@@ -712,6 +724,18 @@ impl App {
             }
         }
         let n = self.selected_books.len();
+
+        // The prompt targets the folder last clicked in the tree (the upload destination).
+        if Button::new("New folder")
+            .size(ButtonSize::Small)
+            .show(ui)
+            .clicked()
+        {
+            self.new_folder_parent = self.device_path.clone();
+            self.new_folder_name = String::new();
+            self.new_folder_open = true;
+            self.new_folder_opened_frame = self.frame;
+        }
         // One row per action pair: the 300px panel clips a three-button row.
         if Button::new(format!("Upload {n} selected books"))
             .size(ButtonSize::Small)
@@ -888,6 +912,77 @@ impl App {
         }
     }
 
+    /// New-folder prompt: Create sends `Cmd::DeviceMkdir(parent, name)`, the worker
+    /// creates the folder and refetches the parent listing. Cancel, Escape, or a
+    /// backdrop click closes the prompt; a name with `/` never reaches the device.
+    fn render_new_folder(&mut self, ctx: &Context) {
+        if !self.new_folder_open {
+            return;
+        }
+        let parent = self.new_folder_parent.clone();
+        let outcome = egui::Modal::new(egui::Id::new("new_folder_modal")).show(ctx, |ui| {
+            let inner = Card::new().show(ui, |ui| {
+                ui.heading(format!("New folder in {parent}"));
+                ui.add_space(10.0);
+                Input::new("folder name")
+                    .label("name")
+                    .width(220.0)
+                    .show(ui, &mut self.new_folder_name);
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if Button::new("Create")
+                        .size(ButtonSize::Small)
+                        .show(ui)
+                        .clicked()
+                    {
+                        return ModalAction::Save;
+                    }
+                    if Button::new("Cancel")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Small)
+                        .show(ui)
+                        .clicked()
+                    {
+                        return ModalAction::Cancel;
+                    }
+                    ModalAction::Stay
+                })
+            });
+            (inner.inner, inner.response.rect)
+        });
+        let (inner, card_rect) = outcome.inner;
+        match inner.inner {
+            ModalAction::Save => {
+                self.new_folder_open = false;
+                let name = self.new_folder_name.trim().to_string();
+                if name.is_empty() {
+                    self.status_line = "folder name is empty".to_string();
+                } else if name.contains('/') {
+                    self.status_line = "folder name must not contain /".to_string();
+                } else {
+                    self.send(Cmd::DeviceMkdir(parent, name));
+                }
+            }
+            ModalAction::Cancel => {
+                self.new_folder_open = false;
+            }
+            ModalAction::Stay => {
+                // Same backdrop/Escape rule as the settings modal.
+                let opened = self.new_folder_opened_frame;
+                let settled = self.frame > opened + 1;
+                let clicked_outside = ctx.input(|i| {
+                    i.pointer.any_click()
+                        && !card_rect.contains(i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO))
+                });
+                let escape =
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                if settled && (clicked_outside || escape) {
+                    self.new_folder_open = false;
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, ctx: &Context) {
         self.frame += 1;
         // `set_armas_theme` only styles arms widgets; panel backgrounds come from egui
@@ -927,6 +1022,7 @@ impl App {
             ui.label(self.status_line.clone());
         });
         self.render_settings(ctx);
+        self.render_new_folder(ctx);
         self.toasts.show(ctx);
     }
 }
@@ -1222,6 +1318,27 @@ async fn run(
                     }
                 }
                 Err(e) => Ev::Error(format!("delete of {path} failed: {e}")),
+            }
+        }
+        Cmd::DeviceMkdir(parent, name) => {
+            let Some(client) = state.client.as_ref() else {
+                return Ev::Warn("no device resolved".to_string());
+            };
+            match client.mkdir(&parent, &name).await {
+                Ok(()) => {
+                    // Refetch the parent so the new folder shows in the tree.
+                    match client.list(&parent).await {
+                        Ok(files) => {
+                            state.listings.insert(parent.clone(), files.clone());
+                            Ev::DeviceFiles {
+                                path: parent,
+                                files,
+                            }
+                        }
+                        Err(e) => Ev::Info(format!("created {name}; listing {parent} failed: {e}")),
+                    }
+                }
+                Err(e) => Ev::Error(e.to_string()),
             }
         }
         Cmd::ApplyConfig(new_cfg) => {

@@ -130,6 +130,20 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
         !names.contains(&"Dune.epub".to_string()),
         "listing after delete: {names:?}"
     );
+
+    // The New folder prompt's Create: mkdir under the selected folder, then the
+    // parent listing refetches and the tree shows the new directory.
+    app.send(Cmd::DeviceMkdir("/Books".to_string(), "Series".to_string()));
+    drain(&mut app, 10).await;
+    let names = names_in(&app, "/Books");
+    assert!(
+        names.contains(&"Series".to_string()),
+        "listing after mkdir: {names:?}"
+    );
+    assert!(
+        _tmp.path().join("Books/Series").is_dir(),
+        "the device got the new folder"
+    );
     assert_eq!(
         app.pending, 0,
         "every command got its event: {}",
