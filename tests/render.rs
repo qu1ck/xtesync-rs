@@ -2257,6 +2257,147 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
     assert!(all.contains("dunes"), "the bold segment is painted");
 }
 
+/// A row is exactly as tall as its own content: a cover row with a short summary
+/// ends 4px below the cover (the frame's inner margin), and a feed row adds exactly
+/// the Open button under the cover, so no empty strip is left at the bottom.
+#[test]
+fn rows_are_only_as_tall_as_their_content() {
+    use egui::epaint::Shape;
+
+    let mut app = app();
+    let mut book_row = book_html("Neuromancer", "William Gibson", "<p>Case is a cowboy.</p>");
+    book_row.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/short.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    let mut feed_row = author_entry("Andy Weir");
+    feed_row.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/feed.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    for (url, seed) in [("short", 1), ("feed", 3)] {
+        app.covers.insert(
+            &format!("http://opds.local/covers/{url}.jpg"),
+            xtesync::covers::thumbnail(
+                &xtesync::mock::cover_bytes(250, 350, seed),
+                app.cfg.cover_size(),
+            )
+            .expect("cover"),
+        );
+    }
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book_row, feed_row],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+
+    let ctx = egui::Context::default();
+    let mut rects: Vec<egui::Rect> = Vec::new();
+    let mut texts: Vec<(egui::Rect, String)> = Vec::new();
+    for i in 0..2 {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        rects.clear();
+        texts.clear();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Rect(r) => rects.push(r.rect),
+                Shape::Text(t) => texts.push((
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.text().to_string(),
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    // Covers scale to the configured 250px height, so both rows paint a 179x250 slot.
+    let mut covers: Vec<egui::Rect> = rects
+        .iter()
+        .filter(|r| r.size() == egui::Vec2::new(179.0, 250.0) && r.max.x <= 585.0)
+        .cloned()
+        .collect();
+    covers.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    assert_eq!(covers.len(), 2, "both rows paint the 179x250 cover");
+    let mut frames: Vec<egui::Rect> = rects
+        .iter()
+        .filter(|r| {
+            r.min.x >= 0.0
+                && r.max.x <= 585.0
+                && r.width() > 300.0
+                && r.height() > 100.0
+                && r.height() < 500.0
+        })
+        .cloned()
+        .collect();
+    frames.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    assert_eq!(frames.len(), 2, "both rows paint their frame");
+
+    // Row 1 is the book row: an acquisition link, so its right section is the cover.
+    let (book_cover, book_frame) = (covers[0], frames[0]);
+    assert!(
+        book_cover.min.y - book_frame.min.y >= 4.0 - 0.01,
+        "the cover starts at the row's inner top: frame y={}, cover y={}",
+        book_frame.min.y,
+        book_cover.min.y
+    );
+    assert!(
+        book_frame.max.y - book_cover.max.y <= 4.0 + 0.01,
+        "the row ends 4px below the cover, no strip: frame y={}, cover y={}",
+        book_frame.max.y,
+        book_cover.max.y
+    );
+    // The short text sits inside that row.
+    let summary = texts
+        .iter()
+        .find(|(_, t)| t.contains("cowboy"))
+        .expect("the summary is painted");
+    assert!(
+        summary.0.max.y <= book_frame.max.y - 4.0 + 0.01,
+        "the text stays inside the row: text y={}, frame y={}",
+        summary.0.max.y,
+        book_frame.max.y
+    );
+
+    // Row 2 is the feed row: cover, then the Open button, nothing below the button.
+    let (feed_cover, feed_frame) = (covers[1], frames[1]);
+    let button = rects
+        .iter()
+        .filter(|r| {
+            r.width() > 30.0
+                && r.width() < 70.0
+                && r.height() > 25.0
+                && r.height() < 40.0
+                && r.min.y > feed_cover.max.y
+        })
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Open button frame below the cover");
+    assert!(
+        feed_frame.max.y - button.max.y <= 4.0 + 0.01,
+        "the row ends 4px below the Open button, no strip: frame y={}, button y={}",
+        feed_frame.max.y,
+        button.max.y
+    );
+}
+
 #[test]
 fn container_row_shows_open_at_the_right_border() {
     use egui::epaint::Shape;

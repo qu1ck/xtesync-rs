@@ -832,7 +832,7 @@ impl App {
                                         .id_salt(("cover", i))
                                         .max_rect(egui::Rect::from_min_max(
                                             egui::pos2(cover_x, top),
-                                            egui::pos2(right, top + cover_h + 34.0),
+                                            egui::pos2(right, ui.max_rect().max.y),
                                         ))
                                         .layout(egui::Layout::top_down(if cover.is_some() {
                                             egui::Align::Center
@@ -865,13 +865,9 @@ impl App {
                                     },
                                 );
                             });
-                            // The cover slot is the row's bottom space; pad so the row
-                            // keeps that height when the text column is shorter.
-                            let used = ui.cursor().min.y - top;
-                            let want = cover.map(|c| c.size[1] as f32 + 26.0).unwrap_or(0.0);
-                            if want > used {
-                                ui.add_space(want - used);
-                            }
+                            // The row's height is the tallest section as laid out: the
+                            // cover (with its Open button below it on a feed row), the
+                            // checkbox slot, or the text column. Nothing is padded.
                         });
                     if row.response.hovered() && ui.rect_contains_pointer(row.response.rect) {
                         // Repaint as the pointer leaves, so the tint clears.
