@@ -441,7 +441,11 @@ fn saving_a_cover_size_clamps_it_and_drops_cached_covers() {
         0,
         "cached covers are dropped so rows refetch at the new height"
     );
-    let saved = std::fs::read_to_string(tmp.path().join("config.toml")).expect("saved file");
+    // Save applies the draft; the config file is untouched until the app exits.
+    let path = tmp.path().join("config.toml");
+    assert!(!path.exists(), "Save wrote the config file mid-session");
+    app.save_on_exit();
+    let saved = std::fs::read_to_string(&path).expect("config file written at exit");
     assert!(saved.contains("cover_size = 1000"), "{saved}");
     assert_eq!(
         rx.try_recv().expect("apply"),
@@ -489,7 +493,7 @@ fn settings_button_opens_the_modal_and_it_stays_open() {
 }
 
 #[test]
-fn save_writes_the_config_file_even_without_a_worker() {
+fn exiting_writes_the_config_even_without_a_worker() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let path = tmp.path().join("config.toml");
     let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,7 +508,12 @@ fn save_writes_the_config_file_even_without_a_worker() {
         &mut app,
         text_center(&out, "Save").expect("Save button painted"),
     );
-    let written = std::fs::read_to_string(&path).expect("Save wrote the config file");
+    assert!(!path.exists(), "Save wrote the config file mid-session");
+
+    // The exit hook writes on the UI thread, so closing the app right after Save
+    // keeps the write; no worker has to drain the command queue.
+    app.save_on_exit();
+    let written = std::fs::read_to_string(&path).expect("exit wrote the config file");
     assert!(
         written.contains("http://cfg.local/opds"),
         "draft not on disk:\n{written}"
@@ -1129,6 +1138,174 @@ fn tree_trunks_center_under_their_parent_boxes() {
             && vertical[0].y < box_rect.center().y
             && vertical[1].y > box_rect.center().y,
         "the vertical arm is not down the box centre: {vertical:?}"
+    );
+}
+
+/// Moves the pointer to `from`, presses the panel separator, then moves to `to`
+/// with the button held. The strip is grabbed from inside the panel (the central
+/// panel's rect covers the exact boundary line).
+fn press_separator(ctx: &egui::Context, app: &mut App, from: egui::Pos2, to: egui::Pos2) {
+    let mut down = RawInput::default();
+    down.events.push(egui::Event::PointerMoved(from));
+    down.events.push(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    let _ = ctx.run(down, |ctx| app.render(ctx));
+    let mut move_only = RawInput::default();
+    move_only.events.push(egui::Event::PointerMoved(to));
+    let _ = ctx.run(move_only, |ctx| app.render(ctx));
+}
+
+/// Releases the button at `at`, then renders one idle frame. egui reads the resize
+/// response from the previous frame, so the panel width lands in this frame.
+fn release_separator(ctx: &egui::Context, app: &mut App, at: egui::Pos2) {
+    let mut up = RawInput::default();
+    up.events.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    let _ = ctx.run(up, |ctx| app.render(ctx));
+    let _ = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+}
+
+/// A full press-drag-release of the separator at `x`, moving `dx` pixels.
+fn drag_separator(ctx: &egui::Context, app: &mut App, x: f32, dx: f32) {
+    let from = egui::Pos2::new(x, 500.0);
+    let to = egui::Pos2::new(x + dx, 500.0);
+    press_separator(ctx, app, from, to);
+    release_separator(ctx, app, to);
+}
+
+#[test]
+fn dragging_the_separators_resizes_and_persists_the_panels() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, &mut app, 2);
+    assert_eq!(
+        (app.nav_width, app.device_width),
+        (260.0, 300.0),
+        "the config widths drive the starting layout"
+    );
+
+    // The left separator is the nav panel's right edge at x = 260; grabbing it
+    // from inside the panel and dragging 62px right grows the panel to 320.
+    drag_separator(&ctx, &mut app, 258.0, 62.0);
+    assert!(
+        (app.nav_width - 320.0).abs() < 1.0,
+        "the nav panel did not follow the drag: {}",
+        app.nav_width
+    );
+
+    // The right separator is the device pane's left edge at x = 1150 - 300 = 850;
+    // dragging 62px left grows the pane to 360.
+    drag_separator(&ctx, &mut app, 852.0, -62.0);
+    assert!(
+        (app.device_width - 360.0).abs() < 1.0,
+        "the device pane did not follow the drag: {}",
+        app.device_width
+    );
+
+    // The drag is clamped to the separator's limits.
+    drag_separator(&ctx, &mut app, 318.0, 900.0);
+    assert!(
+        (app.nav_width - 600.0).abs() < 1.0,
+        "the nav panel is not clamped at its maximum: {}",
+        app.nav_width
+    );
+
+    // The config file is written nowhere while the app runs: startup, drags, and
+    // releases left it absent.
+    assert!(
+        !tmp.path().join("config.toml").exists(),
+        "dragging a separator wrote the config file"
+    );
+
+    // The exit hook, `App::save`, is the app's only write.
+    app.save_on_exit();
+    let saved = Config::load().expect("config file written at exit");
+    assert_eq!(
+        (saved.gui.nav_width, saved.gui.device_width),
+        (600.0, 360.0),
+        "the widths the app exits with are written to the config file"
+    );
+
+    // Nothing changed after that write, so exiting again writes nothing.
+    std::fs::remove_file(tmp.path().join("config.toml")).expect("remove the written file");
+    app.save_on_exit();
+    assert!(
+        !tmp.path().join("config.toml").exists(),
+        "an unchanged config is rewritten at exit"
+    );
+}
+
+#[test]
+fn the_config_file_is_written_only_when_the_app_exits() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
+
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, &mut app, 2);
+    assert!(!path.exists(), "starting up must not write the config file");
+
+    // The width tracks the pointer during the drag and lands on release; the file
+    // stays untouched through both.
+    press_separator(
+        &ctx,
+        &mut app,
+        egui::Pos2::new(258.0, 500.0),
+        egui::Pos2::new(320.0, 500.0),
+    );
+    release_separator(&ctx, &mut app, egui::Pos2::new(320.0, 500.0));
+    assert!(
+        (app.nav_width - 320.0).abs() < 1.0,
+        "the nav panel did not follow the drag: {}",
+        app.nav_width
+    );
+    assert!(
+        !path.exists(),
+        "the config file was written while the app was running"
+    );
+
+    // Closing the window is eframe's shutdown path, which calls `on_exit`.
+    eframe::App::on_exit(&mut app, None);
+    let saved = Config::load().expect("config file written at exit");
+    assert!(
+        (saved.gui.nav_width - 320.0).abs() < 1.0,
+        "the released width was not written at exit: {}",
+        saved.gui.nav_width
+    );
+}
+
+#[test]
+fn config_panel_widths_are_clamped_to_the_drag_limits() {
+    let mut cfg = Config::default();
+    cfg.gui.nav_width = 50.0;
+    cfg.gui.device_width = 900.0;
+    let (tx, _rx) = mpsc::channel(16);
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, cfg);
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, &mut app, 2);
+    assert_eq!(
+        (app.nav_width, app.device_width),
+        (180.0, 700.0),
+        "out-of-range config widths are clamped to the separator limits at startup"
     );
 }
 

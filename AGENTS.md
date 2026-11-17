@@ -1,0 +1,57 @@
+# xtesync — agent notes
+
+## Running the GUI in a headless sandbox
+
+The app is an egui/eframe (glow) windowed app; winit needs a display server.
+
+- winit prefers wayland. Without a compositor it fails with
+  `Could not find wayland compositor`. Clear the wayland env so winit uses X11:
+  set `WAYLAND_DISPLAY=` (empty) and point `DISPLAY` at the X server.
+- Plain `Xvfb :N -screen 0 WxHx24` segfaults on this box while loading `libglx.so`
+  (crash frames go through `libnvidia-egl-gbm` → `libEGL_nvidia` → `swrast_dri`).
+  Disable the server-side GLX extension; the app renders through wgpu/Vulkan
+  (lavapipe, software Vulkan, in the sandbox), so it does not need server-side GLX:
+
+  ```sh
+  Xvfb :99 -screen 0 1280x1024x24 -extension GLX &
+  ```
+
+- There is no window manager, so nothing can move the pointer, press the window's
+  close button, or send keystrokes. `--quit-after SECS` closes the window on a
+  timer from inside the app (`src/main.rs`), which goes through winit's
+  `CloseRequested` → eframe `save_and_destroy` → `App::on_exit` — the same shutdown
+  path a window-manager close takes. Use it to verify exit behaviour for real
+  (e.g. the config-file write at exit).
+- Point the app at a temp config so the real `~/.config/xtesync/config.toml` is
+  untouched: `XTESYNC_CONFIG=/tmp/xt-run/config.toml`.
+
+Full example — open a window, run 6 s, exit, check the exit hook wrote the config:
+
+```sh
+Xvfb :99 -screen 0 1280x1024x24 -extension GLX &
+DISPLAY=:99 WAYLAND_DISPLAY= XTESYNC_CONFIG=/tmp/xt-run/config.toml \
+  ./target/debug/xtesync --quit-after 6
+echo $?   # 0 when the app closed itself; inspect /tmp/xt-run/config.toml
+pkill Xvfb
+```
+
+`xvfb-run -a cargo run -- --smoke` works for the headless self-check (the `--smoke`
+path never opens a window), but `xvfb-run` alone does not fix the GLX segfault for
+a windowed run.
+
+## UI verification without a window
+
+`tests/render.rs` drives the real `App::render` through `egui::Context::run` with
+`RawInput` events (pointer moves, button presses, key presses). Panel drags, modal
+clicks, and the exit hook (`eframe::App::on_exit`) are all exercised there, so most
+UI behaviour is verified by `cargo test` with no display.
+
+## Checks
+
+```sh
+cargo fmt && cargo test && cargo clippy --all-targets -- -D warnings
+```
+
+The fidelity test against the real OPDS server (`tests/fidelity.rs`) is `#[ignore]`d;
+run it with `cargo test -- --ignored` when the server and credentials in the config
+file are available.

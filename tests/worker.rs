@@ -240,7 +240,7 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
 }
 
 #[tokio::test]
-async fn applying_settings_saves_the_config_and_reloads_the_catalog() {
+async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     // `Config::file_path` reads `$XTESYNC_CONFIG`; it is process-global, so this file path is
     // fixed for the test's lifetime and no other test here uses the config file.
     let (cfg, targets, tmp) = fixtures().await;
@@ -258,16 +258,15 @@ async fn applying_settings_saves_the_config_and_reloads_the_catalog() {
         .await
         .expect("send");
     match recv_non_cover(&mut rx_ev).await {
-        Ev::Info(msg) => assert!(msg.contains("settings saved"), "{msg}"),
+        Ev::Info(msg) => assert!(msg.contains("settings applied"), "{msg}"),
         other => panic!("expected Info, got {other:?}"),
     }
-    let written = std::fs::read_to_string(&cfg_path).expect("config file was written");
     assert!(
-        written.contains("/Library"),
-        "upload_dir not persisted:\n{written}"
+        !cfg_path.exists(),
+        "ApplyConfig wrote the config file; the app writes it only at exit"
     );
 
-    // The OPDS client was rebuilt from the saved config; the catalog still loads.
+    // The OPDS client was rebuilt from the applied config; the catalog still loads.
     tx_cmd.send(Cmd::LoadRoot).await.expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Root { shelves, .. } => assert_eq!(shelves.len(), 3, "catalog reloaded"),
@@ -339,7 +338,7 @@ fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
 }
 
 #[tokio::test]
-async fn settings_save_click_writes_the_config_file() {
+async fn settings_save_click_applies_the_draft_and_writes_nothing() {
     let (cfg, targets, tmp) = fixtures().await;
     let cfg_path = tmp.path().join("config.toml");
     let _guard = CFG_ENV.lock().await;
@@ -366,35 +365,36 @@ async fn settings_save_click_writes_the_config_file() {
         "Save did not send ApplyConfig: {queued:?}"
     );
 
-    // Hand the queue to the worker; it must write the draft to the config file.
+    // Hand the queue to the worker: it applies the draft and reports; the config
+    // file stays untouched while the app runs.
     let (tx_ev, mut rx_ev) = mpsc::channel(32);
     tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
     for cmd in queued {
         tx_cmd.send(cmd).await.expect("feed worker");
     }
-    let mut written = String::new();
-    for _ in 0..300 {
-        written = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-        if written.contains("/FromGui") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        written.contains("/FromGui"),
-        "Save did not write the draft to disk:\n{written}"
-    );
     let mut found_info = false;
     for _ in 0..60 {
         if let Ok(Ev::Info(msg)) = rx_ev.try_recv()
-            && msg.contains("settings saved")
+            && msg.contains("settings applied")
         {
             found_info = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(found_info, "no 'settings saved' event");
+    assert!(found_info, "no 'settings applied' event");
+    assert!(
+        !cfg_path.exists(),
+        "the Save click wrote the config file mid-session"
+    );
+
+    // Exiting writes the applied draft.
+    app.save_on_exit();
+    let written = std::fs::read_to_string(&cfg_path).expect("config file written at exit");
+    assert!(
+        written.contains("/FromGui"),
+        "the draft was not written at exit:\n{written}"
+    );
 }
 
 #[tokio::test]

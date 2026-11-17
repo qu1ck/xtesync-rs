@@ -18,6 +18,16 @@ use crate::discovery::resolve_device;
 use crate::opds::{Entry, Nav, OpdsClient, Shelf};
 use crate::tree::{TreeItem, TreeView};
 
+/// The left/right side panels' ids, default widths, and the drag limits of their
+/// separators. The widths live in the config file (`gui.nav_width`,
+/// `gui.device_width`) and are written when the app exits.
+pub const DEFAULT_NAV_WIDTH: f32 = 260.0;
+pub const DEFAULT_DEVICE_WIDTH: f32 = 300.0;
+pub const MIN_NAV_WIDTH: f32 = 180.0;
+pub const MAX_NAV_WIDTH: f32 = 600.0;
+pub const MIN_DEVICE_WIDTH: f32 = 200.0;
+pub const MAX_DEVICE_WIDTH: f32 = 700.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     LoadRoot,
@@ -107,6 +117,16 @@ pub struct App {
     rx: mpsc::Receiver<Ev>,
     /// Applied config; the worker gets a clone via `Cmd::ApplyConfig`.
     pub cfg: Config,
+    /// Live panel widths: what the separators are at now, read back from egui's
+    /// panel state every frame, and written to the config file when the app exits.
+    pub nav_width: f32,
+    pub device_width: f32,
+    /// The config as last written to the config file: the file loaded at startup,
+    /// then the config after every exit write. `save_on_exit` writes the file only
+    /// when the live config differs from it.
+    saved_config: Config,
+    /// The config's widths are seeded into egui's panel state on the first frame.
+    panels_seeded: bool,
     /// Draft copy edited inside the Settings modal.
     pub settings_draft: Config,
     pub settings_open: bool,
@@ -164,6 +184,9 @@ pub struct App {
     /// Commands sent and not yet answered by a worker event; keeps the frame loop
     /// repainting while a command is in flight, so events are never left undrained.
     pub pending: usize,
+    /// Window-close time for `--quit-after`; eframe's shutdown path then runs
+    /// `on_exit`, the same as a window manager close.
+    pub quit_after: Option<std::time::Instant>,
     toasts: ToastManager,
 }
 
@@ -174,6 +197,13 @@ impl App {
             tx,
             rx,
             cfg: cfg.clone(),
+            nav_width: cfg.gui.nav_width.clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH),
+            device_width: cfg
+                .gui
+                .device_width
+                .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH),
+            saved_config: cfg.clone(),
+            panels_seeded: false,
             cover_size_text: cfg.cover_size().to_string(),
             settings_draft: cfg,
             settings_open: false,
@@ -204,6 +234,7 @@ impl App {
             status_line: String::from("idle"),
             busy: false,
             pending: 0,
+            quit_after: None,
             toasts: ToastManager::new(),
             covers: CoverCache::default(),
             hovered_book: None,
@@ -237,6 +268,30 @@ impl App {
         self.next_page = None;
         self.prev_page = None;
         self.first_next = None;
+    }
+
+    /// The app's only config-file write: eframe's `save` hook calls it when the app
+    /// exits. The widths the separators ended at are folded into the config, and the
+    /// file is rewritten only when the live config differs from the last write (a
+    /// settings change, a panel width change, a width that was out of the drag limits).
+    /// Nothing is written while the app runs: not at startup, not on Settings Save,
+    /// not at drag release.
+    pub fn save_on_exit(&mut self) {
+        self.cfg.gui.nav_width = self.nav_width;
+        self.cfg.gui.device_width = self.device_width;
+        if self.cfg == self.saved_config {
+            return;
+        }
+        self.saved_config = self.cfg.clone();
+        match self.cfg.save() {
+            Ok(()) => {}
+            Err(e) => {
+                let path = Config::file_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                tracing::warn!("saving config to {path}: {e}");
+            }
+        }
     }
 
     /// Pulls every queued event into the app state; returns the number drained so
@@ -889,11 +944,8 @@ impl App {
                 self.cfg.gui.cover_size =
                     size.clamp(crate::covers::MIN_COVER_SIZE, crate::covers::MAX_COVER_SIZE);
                 self.cover_size_text = self.cfg.gui.cover_size.to_string();
-                // Persist on the UI thread: closing the app right after Save must not lose the
-                // write queued to the worker's runtime.
-                if let Err(e) = self.cfg.save() {
-                    self.status_line = format!("saving settings failed: {e}");
-                }
+                // Save applies the draft to the live config; the config file is not
+                // touched here, it is written when the app exits.
                 self.settings_open = false;
                 // Cached covers are scaled for the old height; rows refetch at the new one.
                 self.covers.clear();
@@ -1026,12 +1078,53 @@ impl App {
                 }
             });
         });
+        // The config supplies the starting widths. egui persists each panel's state
+        // by id, so seeding here replaces whatever eframe's storage file kept, and
+        // the config stays the single source of the layout.
+        if !self.panels_seeded {
+            self.panels_seeded = true;
+            let height = ctx.input(|i| i.content_rect().height()).max(1.0);
+            let seeds = [
+                (egui::Id::from("nav"), self.nav_width),
+                (egui::Id::from("device"), self.device_width),
+            ];
+            for (id, width) in seeds {
+                let rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
+                ctx.data_mut(|d| {
+                    d.insert_persisted(id, egui::containers::panel::PanelState { rect });
+                });
+            }
+        }
+
         SidePanel::left("nav")
-            .exact_width(260.0)
+            .resizable(true)
+            .min_width(MIN_NAV_WIDTH)
+            .max_width(MAX_NAV_WIDTH)
+            .default_width(self.nav_width)
             .show(ctx, |ui| self.render_nav(ui));
         SidePanel::right("device")
-            .exact_width(300.0)
+            .resizable(true)
+            .min_width(MIN_DEVICE_WIDTH)
+            .max_width(MAX_DEVICE_WIDTH)
+            .default_width(self.device_width)
             .show(ctx, |ui| self.render_device(ui));
+
+        // The widths the separators are at now, read back from egui's panel state,
+        // are what the config gets on exit.
+        let nav_state = ctx.data_mut(|d| {
+            d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::from("nav"))
+        });
+        if let Some(state) = nav_state {
+            self.nav_width = state.rect.width().clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH);
+        }
+        let device_state = ctx.data_mut(|d| {
+            d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::from("device"))
+        });
+        if let Some(state) = device_state {
+            self.device_width = state.rect.width().clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH);
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             self.render_books(ui);
             ui.add_space(6.0);
@@ -1048,10 +1141,35 @@ impl eframe::App for App {
         if self.drain_events() > 0 {
             ctx.request_repaint();
         }
+        if let Some(at) = self.quit_after {
+            let now = std::time::Instant::now();
+            if now >= at {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // eframe only runs `update` when a repaint is scheduled; ask for one
+                // before the deadline so the close is sent.
+                ctx.request_repaint_after((at - now).min(std::time::Duration::from_millis(200)));
+            }
+        }
         if self.pending > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.render(ctx);
+    }
+
+    /// `save` is called only when eframe's `persistence` feature is on, which we do
+    /// not enable, so the exit hook is `on_exit`. Keeping `save` wired is harmless:
+    /// `save_on_exit` writes the config file only when it changed.
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.save_on_exit();
+    }
+
+    /// eframe calls this once on shutdown, after `save`, unconditionally: the widths
+    /// the separators ended at are folded into the config, and the file is written
+    /// only if the config changed. Closing the window (the window manager's close,
+    /// the Quit button) runs this through `save_and_destroy`.
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.save_on_exit();
     }
 }
 
@@ -1374,15 +1492,7 @@ async fn run(
                 Ok(c) => *opds = c,
                 Err(e) => return Ev::Error(format!("settings: {e}")),
             }
-            match cfg.save() {
-                Ok(()) => {
-                    let path = Config::file_path()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| "config file".to_string());
-                    Ev::Info(format!("settings saved to {path}"))
-                }
-                Err(e) => Ev::Error(format!("saving settings failed: {e}")),
-            }
+            Ev::Info("settings applied".to_string())
         }
     }
 }

@@ -8,11 +8,12 @@ anyhow = "1.0.104"
 armas = "0.2.2"
 base64 = "0.23.1"
 bytes = "1.12.1"
-eframe = "0.33.3"
+eframe = { version = "0.33.3", features = ["wgpu"] }
 egui = "0.33.3"
 futures = "0.3.34"
 http = "1.5.0"
 http-body-util = "0.1.5"
+glow = "0.16.0"
 hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["server", "server-auto", "tokio", "http1"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }

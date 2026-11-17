@@ -46,6 +46,13 @@ fn main() -> Result<()> {
         cfg.opds.password = pass;
     }
 
+    // QA hook: `--quit-after SECS` closes the window on a timer, so a run without a
+    // window manager (Xvfb) can exercise the real shutdown path, where eframe calls
+    // `on_exit` and the config file is written.
+    let quit_at = flag(&args, "--quit-after")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
+
     let (tx_cmd, rx_cmd) = tokio::sync::mpsc::channel::<xtesync::app::Cmd>(32);
     let (tx_ev, rx_ev) = tokio::sync::mpsc::channel::<xtesync::app::Ev>(32);
     rt.spawn(worker(
@@ -57,6 +64,9 @@ fn main() -> Result<()> {
     let app_cfg = cfg.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
+        // Vulkan renderer via wgpu; wgpu falls back to lavapipe (software Vulkan)
+        // when no hardware ICD is usable.
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     eframe::run_native(
@@ -68,7 +78,9 @@ fn main() -> Result<()> {
             } else {
                 armas::prelude::Theme::light()
             });
-            Ok(Box::new(App::new(tx_cmd, rx_ev, app_cfg)))
+            let mut app = App::new(tx_cmd, rx_ev, app_cfg);
+            app.quit_after = quit_at;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow!("eframe failed: {e}"))?;
