@@ -1,5 +1,5 @@
-//! Headless egui render tests: the three panes show server navigation, the book
-//! list, and the device pane, driven by real event state.
+//! Headless egui render tests: the three panes show the books list with its root
+//! dropdown, the staging pane, and the device pane, driven by real event state.
 
 use egui::{RawInput, Vec2};
 use tokio::sync::mpsc;
@@ -135,7 +135,7 @@ fn text_rects(app: &mut App, frames: usize) -> Vec<(egui::Rect, String, usize)> 
 }
 
 #[test]
-fn three_panes_show_navigation_books_and_device() {
+fn three_panes_show_root_menu_books_and_device() {
     let mut app = app();
     app.apply_event(Ev::Root {
         nav: vec![Nav {
@@ -189,7 +189,15 @@ fn three_panes_show_navigation_books_and_device() {
         }],
         msg: String::new(),
     });
-    let text = rendered_text(&mut app);
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    // The nav and shelf labels live only in the root menu, so open it before asserting.
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Root").expect("root trigger painted"),
+    );
+    let text = painted_text(&render(&ctx, &mut app, 2));
     assert!(
         text.contains("All books"),
         "navigation label missing:\n{text}"
@@ -355,6 +363,23 @@ fn text_center_rightmost(out: &egui::FullOutput, needle: &str) -> Option<egui::P
             }
         })
         .max_by(|a, b| a.x.total_cmp(&b.x))
+}
+
+/// The painted centre of the `needle` shape furthest down: the root menu opens below its
+/// trigger, so a test picks the menu row over an identically titled crumb by its `y`.
+fn text_center_lowest(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+    out.shapes
+        .iter()
+        .filter_map(|clipped| {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == needle
+            {
+                Some(text.pos + text.galley.rect.size() / 2.0)
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
 }
 
 /// The anchor (top-left) and size of a painted label.
@@ -1331,24 +1356,17 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
     let ctx = egui::Context::default();
     let _ = render(&ctx, &mut app, 2);
     assert_eq!(
-        (app.nav_width, app.staging_width, app.device_width),
-        (260.0, 265.0, 300.0),
+        (app.staging_width, app.device_width),
+        (265.0, 300.0),
         "the config widths drive the starting layout"
     );
 
     // egui sizes a side panel by the pointer's distance from the panel's far edge, so
     // each separator grab is just inside its panel and the width after a drag is the
-    // pointer's final x measured from that edge. The nav panel's far edge is x=0, so
-    // pressing at 258 and dragging 62px right leaves the pointer at 320: nav = 320.
-    drag_separator(&ctx, &mut app, 258.0, 62.0);
-    assert_eq!(
-        app.nav_width, 320.0,
-        "the nav panel did not follow the drag"
-    );
-
-    // The staging panel sits between the book list and the device pane, so its
-    // separator is its left edge at 850 - 265 = 585. Pressing at 583 and dragging
-    // 122px left puts the pointer at 461, so the panel grows to 850 - 461 = 389.
+    // pointer's final x measured from that edge. Staging sits between the book panel
+    // and the device pane, so its separator is its left edge at 1150 - 300 - 265 =
+    // 585. Pressing at 583 and dragging 122px left puts the pointer at 461, so the
+    // panel grows to 850 - 461 = 389.
     drag_separator(&ctx, &mut app, 583.0, -122.0);
     assert_eq!(
         app.staging_width, 389.0,
@@ -1357,7 +1375,7 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
 
     // The device pane's separator is its left edge at 1150 - 300 = 850, so pressing
     // at 852 and dragging 62px left puts the pointer at 790: 1150 - 790 = 360. The
-    // book list (the central panel) absorbs the shrink; staging keeps its width.
+    // book panel absorbs the change, so staging keeps its width.
     drag_separator(&ctx, &mut app, 852.0, -62.0);
     assert_eq!(
         app.device_width, 360.0,
@@ -1368,33 +1386,28 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
         "the device drag changed the staging panel's width"
     );
 
-    // Staging's own limits, at both ends. The staging panel spans 401..790 (nav 320,
-    // device 360), so its separator is its left edge at x = 401. Pressing at 402 and
-    // dragging 400px left asks for 788, over the 600 maximum, so egui stops at the
-    // space left of the other panels: 1150 - 320 - 360 = 470. Dragging one panel's
-    // separator moves only that panel, so the nav pane keeps its 320.
+    // Staging's own limits, at both ends. Staging now spans 401..790 (device 360), so
+    // its separator is its left edge at x = 401. Pressing at 402 and dragging 400px
+    // left asks for 790 - 2 = 788, past the 600 maximum, so the limit binds and the
+    // panel stops at 600. Dragging one panel's separator moves only that panel.
     drag_separator(&ctx, &mut app, 402.0, -400.0);
     assert_eq!(
-        app.staging_width, 470.0,
-        "the staging panel ran past the space the other panels leave"
-    );
-    assert_eq!(
-        app.nav_width, 320.0,
-        "the staging drag moved the nav panel's edge"
+        app.staging_width, 600.0,
+        "the staging panel ran past its maximum"
     );
 
-    // A right drag of the same separator (now at 790 - 470 = 320) asks for less than
-    // the 265 minimum, so the panel stops at that limit. Pressing at 330 — 10px
-    // inside the panel, clear of the nav strip that ends at 326 — keeps the nav pane
-    // at 320: the pointer's path never touches it.
-    drag_separator(&ctx, &mut app, 330.0, 400.0);
+    // A right drag of the same separator (now at 790 - 600 = 190) asks for
+    // 790 - 592 = 198, under the 265 minimum, so the panel stops at that limit.
+    // Pressing at 192, 2px inside the panel and clear of the book panel's edge,
+    // keeps the book panel's width the only thing that changes.
+    drag_separator(&ctx, &mut app, 192.0, 400.0);
     assert_eq!(
         app.staging_width, 265.0,
         "the staging panel shrank below its minimum"
     );
     assert_eq!(
-        app.nav_width, 320.0,
-        "the staging shrink moved the nav panel's edge"
+        app.device_width, 360.0,
+        "the staging shrink moved the device pane's edge"
     );
 
     // The config file is written nowhere while the app runs: startup, drags, and
@@ -1408,12 +1421,8 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
     app.save_on_exit();
     let saved = Config::load().expect("config file written at exit");
     assert_eq!(
-        (
-            saved.gui.nav_width,
-            saved.gui.staging_width,
-            saved.gui.device_width
-        ),
-        (320.0, 265.0, 360.0),
+        (saved.gui.staging_width, saved.gui.device_width),
+        (265.0, 360.0),
         "the widths the app exits with are written to the config file"
     );
 
@@ -1441,18 +1450,19 @@ fn the_config_file_is_written_only_when_the_app_exits() {
     assert!(!path.exists(), "starting up must not write the config file");
 
     // The width tracks the pointer during the drag and lands on release; the file
-    // stays untouched through both.
+    // stays untouched through both. Staging's separator is its left edge at 585, so
+    // pressing at 583 and dragging to 461 asks for 850 - 461 = 389.
     press_separator(
         &ctx,
         &mut app,
-        egui::Pos2::new(258.0, 500.0),
-        egui::Pos2::new(320.0, 500.0),
+        egui::Pos2::new(583.0, 500.0),
+        egui::Pos2::new(461.0, 500.0),
     );
-    release_separator(&ctx, &mut app, egui::Pos2::new(320.0, 500.0));
+    release_separator(&ctx, &mut app, egui::Pos2::new(461.0, 500.0));
     assert!(
-        (app.nav_width - 320.0).abs() < 1.0,
-        "the nav panel did not follow the drag: {}",
-        app.nav_width
+        (app.staging_width - 389.0).abs() < 1.0,
+        "the staging panel did not follow the drag: {}",
+        app.staging_width
     );
     assert!(
         !path.exists(),
@@ -1463,16 +1473,15 @@ fn the_config_file_is_written_only_when_the_app_exits() {
     eframe::App::on_exit(&mut app, None);
     let saved = Config::load().expect("config file written at exit");
     assert!(
-        (saved.gui.nav_width - 320.0).abs() < 1.0,
+        (saved.gui.staging_width - 389.0).abs() < 1.0,
         "the released width was not written at exit: {}",
-        saved.gui.nav_width
+        saved.gui.staging_width
     );
 }
 
 #[test]
 fn config_panel_widths_are_clamped_to_the_drag_limits() {
     let mut cfg = Config::default();
-    cfg.gui.nav_width = 50.0;
     cfg.gui.staging_width = 90.0;
     cfg.gui.device_width = 900.0;
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -1481,8 +1490,8 @@ fn config_panel_widths_are_clamped_to_the_drag_limits() {
     let ctx = egui::Context::default();
     let _ = render(&ctx, &mut app, 2);
     assert_eq!(
-        (app.nav_width, app.staging_width, app.device_width),
-        (180.0, 265.0, 700.0),
+        (app.staging_width, app.device_width),
+        (265.0, 700.0),
         "out-of-range config widths are clamped to the separator limits at startup"
     );
 }
@@ -1851,10 +1860,17 @@ fn nav_link_clicks_replace_the_breadcrumb_trail() {
 
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
+    // The root crumb is the menu trigger: open it, then pick the nav row.
     click(
         &ctx,
         &mut app,
-        text_center(&out, "All books").expect("nav entry painted"),
+        text_center(&out, "Root").expect("root trigger painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "All books").expect("menu row painted"),
     );
     match recv_cmd(&mut rx) {
         Cmd::OpenFeed { url, title } => {
@@ -1879,6 +1895,111 @@ fn nav_link_clicks_replace_the_breadcrumb_trail() {
         "a top-level feed replaces the trail, it does not append"
     );
     assert_eq!(app.crumbs[0].title, "All books");
+}
+
+#[test]
+fn the_root_dropdown_lists_the_servers_top_containers() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.apply_event(Ev::Root {
+        nav: vec![Nav {
+            title: "All books".to_string(),
+            href: "http://opds.local/books".to_string(),
+        }],
+        shelves: vec![Shelf {
+            title: "Sci-Fi".to_string(),
+            href: "http://opds.local/shelf/1".to_string(),
+        }],
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    let root = text_center(&out, "Root").expect("root trigger painted");
+    assert!(
+        !text.contains("All books") && !text.contains("Sci-Fi"),
+        "the closed menu must not paint its items:\n{text}"
+    );
+    for needle in ["Server", "Navigation", "Shelves"] {
+        assert!(
+            !text.contains(needle),
+            "the deleted nav panel's label {needle} is still painted:\n{text}"
+        );
+    }
+    // Open the menu: the server's top-level containers are listed.
+    click(&ctx, &mut app, root);
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    assert!(
+        text.contains("All books"),
+        "nav link missing from the menu:\n{text}"
+    );
+    assert!(
+        text.contains("Sci-Fi"),
+        "shelf missing from the menu:\n{text}"
+    );
+    // Picking a row opens that feed and restarts the trail.
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "All books").expect("menu row painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/books");
+            assert_eq!(title, "All books");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    assert!(app.crumbs.is_empty(), "the selection restarts the trail");
+    app.apply_event(Ev::Feed {
+        title: "All books".to_string(),
+        url: "http://opds.local/books".to_string(),
+        books: vec![book("Neuromancer", "William Gibson")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(app.crumbs.len(), 1, "the feed pushes exactly one crumb");
+    assert_eq!(app.crumbs[0].title, "All books");
+}
+
+#[test]
+fn searching_from_the_books_panel_sends_the_query() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(app.crumbs.len(), 1, "the trail holds a crumb to reset");
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    // The books panel is now the leftmost pane (x 0..585 on the test screen), so the
+    // empty box's placeholder proves the search field sits in it.
+    let (pos, _) = text_pos(&out, "Search books").expect("placeholder painted");
+    assert!(
+        pos.x < 585.0,
+        "the search box is not in the books panel: {pos}"
+    );
+    app.query = "dune".to_string();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Go").expect("Go button painted"),
+    );
+    assert_eq!(recv_cmd(&mut rx), Cmd::Search("dune".to_string()));
+    assert!(app.crumbs.is_empty(), "the search restarts the trail");
 }
 
 #[test]
@@ -1923,8 +2044,8 @@ fn long_summary_wraps_within_the_center_panel() {
         per_page: None,
     });
     let painted = text_rects(&mut app, 2);
-    // The center panel runs from x=260 to x=585 on a 1150px screen (nav 260, staging
-    // 265, device 300).
+    // The book panel runs from x=0 to x=585 on a 1150px screen (staging 265, device
+    // 300), so wrapped text has to stay inside that band.
     let words = ["shenanigans", "repeated", "expect"];
     let summary: Vec<(egui::Rect, String, usize)> = painted
         .into_iter()
@@ -2062,7 +2183,7 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
                     if r.rect.size() == egui::Vec2::new(179.0, 250.0) {
                         covers.push(r.rect);
                     }
-                    // 14x14 tick boxes in the book pane (x band 260..585); the device
+                    // 14x14 tick boxes in the book panel (x band 0..585); the device
                     // pane's tree paints its own 14x14 +/- boxes right of x=850, and the
                     // staging panel between them paints none.
                     if r.rect.size() == egui::Vec2::new(14.0, 14.0) && r.rect.max.x <= 585.0 {
@@ -2085,7 +2206,7 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
     // The row frame spans the whole book pane; its right border is the target.
     let row = rects
         .iter()
-        .filter(|r| r.min.x >= 260.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
+        .filter(|r| r.min.x >= 0.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
         .max_by(|a, b| a.width().total_cmp(&b.width()))
         .expect("the book row frame");
     for cover in &covers {
@@ -2183,7 +2304,7 @@ fn container_row_shows_open_at_the_right_border() {
 
     let row = rects
         .iter()
-        .filter(|r| r.min.x >= 260.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
+        .filter(|r| r.min.x >= 0.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
         .max_by(|a, b| a.width().total_cmp(&b.width()))
         .expect("the container row frame");
     // A container row has no cover, so the Open button is the only thing in the right
@@ -2262,7 +2383,7 @@ fn hovering_a_book_row_tints_its_background() {
                     if r.rect.width() > 300.0
                         && r.rect.height() > 40.0
                         && r.rect.height() < 100.0
-                        && r.rect.min.x >= 260.0
+                        && r.rect.min.x >= 0.0
                         && r.rect.max.x <= 585.0 =>
                 {
                     Some((r.rect, r.fill))
@@ -2280,6 +2401,9 @@ fn hovering_a_book_row_tints_its_background() {
     let mut hover = RawInput::default();
     hover.events.push(egui::Event::PointerMoved(row0.center()));
     let _ = ctx.run(hover, |ctx| app.render(ctx));
+    // The row reports itself hovered in the frame after the pointer move, and the tint
+    // is painted from the frame after that, so two idle frames follow the move.
+    let _ = ctx.run(RawInput::default(), |ctx| app.render(ctx));
     let out3 = ctx.run(RawInput::default(), |ctx| app.render(ctx));
     let after = fills(&out3);
     let tinted: Vec<(egui::Rect, egui::Color32)> = after

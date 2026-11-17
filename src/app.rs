@@ -1,5 +1,6 @@
-//! egui app: four panes — OPDS navigation/shelves/search on the left, the book list
-//! in the centre, the staging panel, then the Crosspoint device pane on the right.
+//! egui app: three panes — the book list on the left, with the root navigation
+//! dropdown and the books search box at its top, the staging panel, then the
+//! Crosspoint device pane on the right.
 //!
 //! All network work runs on a tokio worker task; the UI talks to it over an
 //! mpsc channel and drains events every frame.
@@ -21,13 +22,10 @@ use crate::opds::{Entry, Nav, OpdsClient, Shelf};
 use crate::tree::{TreeItem, TreeView};
 
 /// The side panels' ids, default widths, and the drag limits of their separators.
-/// The widths live in the config file (`gui.nav_width`, `gui.staging_width`,
-/// `gui.device_width`) and are written when the app exits.
-pub const DEFAULT_NAV_WIDTH: f32 = 260.0;
+/// The widths live in the config file (`gui.staging_width`, `gui.device_width`)
+/// and are written when the app exits.
 pub const DEFAULT_DEVICE_WIDTH: f32 = 300.0;
 pub const DEFAULT_STAGING_WIDTH: f32 = 265.0;
-pub const MIN_NAV_WIDTH: f32 = 180.0;
-pub const MAX_NAV_WIDTH: f32 = 600.0;
 pub const MIN_DEVICE_WIDTH: f32 = 200.0;
 pub const MAX_DEVICE_WIDTH: f32 = 700.0;
 pub const MIN_STAGING_WIDTH: f32 = 265.0;
@@ -180,7 +178,6 @@ pub struct App {
     pub cfg: Config,
     /// Live panel widths: what the separators are at now, read back from egui's
     /// panel state every frame, and written to the config file when the app exits.
-    pub nav_width: f32,
     pub device_width: f32,
     /// Live staging panel width, seeded from `gui.staging_width`.
     pub staging_width: f32,
@@ -269,7 +266,6 @@ impl App {
             tx,
             rx,
             cfg: cfg.clone(),
-            nav_width: cfg.gui.nav_width.clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH),
             device_width: cfg
                 .gui
                 .device_width
@@ -359,7 +355,6 @@ impl App {
     /// Nothing is written while the app runs: not at startup, not on Settings Save,
     /// not at drag release.
     pub fn save_on_exit(&mut self) {
-        self.cfg.gui.nav_width = self.nav_width;
         self.cfg.gui.device_width = self.device_width;
         self.cfg.gui.staging_width = self.staging_width;
         if self.cfg == self.saved_config {
@@ -527,18 +522,109 @@ impl App {
             }
         }
     }
-    fn render_nav(&mut self, ui: &mut Ui) {
-        ui.heading("Server");
-        if Button::new("Root")
-            .size(ButtonSize::Small)
-            .show(ui)
-            .clicked()
-        {
-            self.send(Cmd::LoadRoot);
-        }
+
+    fn render_books(&mut self, ui: &mut Ui) {
+        let theme = ui.ctx().armas_theme();
+        // The root dropdown lists the server's top-level containers: the nav links from
+        // the root feed, then the shelves. The menu's rows are picked by loop index, so
+        // this list is built in the order the menu paints them.
+        let targets: Vec<(String, String)> = self
+            .nav
+            .iter()
+            .map(|n| (n.title.clone(), n.href.clone()))
+            .chain(
+                self.shelves
+                    .iter()
+                    .map(|s| (s.title.clone(), s.href.clone())),
+            )
+            .collect();
+        let nav_len = self.nav.len();
+        // The width the menu needs: the longest title measured in the font its items are
+        // painted in, so no label is clipped.
+        let font = egui::FontId::proportional(theme.typography.sm);
+        let widest = targets
+            .iter()
+            .map(|(t, _)| {
+                ui.painter()
+                    .layout_no_wrap(t.clone(), font.clone(), egui::Color32::PLACEHOLDER)
+                    .rect
+                    .width()
+            })
+            .max_by(f32::total_cmp)
+            .unwrap_or(0.0);
+        let menu_w = (widest + 40.0).clamp(200.0, 420.0);
+
+        // Row 1 is the trail. "Root" is the dropdown trigger; arms' Breadcrumb paints the
+        // chevron before every item after the first, so the chevron after Root comes from
+        // here. Clicking a crumb truncates the trail back to it.
+        ui.horizontal(|ui| {
+            let menu_resp = ui.menu_button(
+                egui::RichText::new("Root")
+                    .size(theme.typography.base)
+                    .color(theme.muted_foreground()),
+                |ui| {
+                    ui.set_max_width(menu_w);
+                    let mut picked: Option<usize> = None;
+                    for (i, (title, _)) in targets.iter().enumerate() {
+                        if ui
+                            .button(egui::RichText::new(title.clone()).size(theme.typography.sm))
+                            .clicked()
+                        {
+                            picked = Some(i);
+                            ui.close();
+                        }
+                        if i + 1 == nav_len && nav_len < targets.len() {
+                            ui.separator();
+                        }
+                    }
+                    if targets.is_empty() {
+                        ui.add_enabled(false, egui::Button::new("no navigation on this server"));
+                    }
+                    picked
+                },
+            );
+            let selected = menu_resp.inner.flatten();
+            ui.label(
+                egui::RichText::new(">")
+                    .size(theme.typography.base)
+                    .color(theme.muted_foreground()),
+            );
+            let crumbs = self.crumbs.clone();
+            let trail_resp = Breadcrumb::new().show(ui, |bc| {
+                for (i, c) in crumbs.iter().enumerate() {
+                    if i + 1 == crumbs.len() {
+                        let _ = bc.item(&c.title, None).current();
+                    } else {
+                        bc.item(&c.title, None);
+                    }
+                }
+            });
+            if let Some(i) = selected
+                && let Some((title, href)) = targets.get(i)
+            {
+                self.restart_trail();
+                self.send(Cmd::OpenFeed {
+                    url: href.clone(),
+                    title: title.clone(),
+                });
+            }
+            if let Some(idx) = trail_resp.clicked
+                && let Some(c) = crumbs.get(idx)
+            {
+                self.crumbs.truncate(idx + 1);
+                self.page = 1;
+                self.first_next = None;
+                self.send(Cmd::OpenFeed {
+                    url: c.url.clone(),
+                    title: c.title.clone(),
+                });
+            }
+        });
+
+        // The search box queries the feed the trail shows, so the trail is reset first:
+        // the results read as a fresh feed.
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            // Leave room for the Go button; SearchInput consumes the rest of the row.
             let width = ui.available_width() - 54.0;
             SearchInput::new()
                 .placeholder("Search books")
@@ -549,75 +635,7 @@ impl App {
                 self.send(Cmd::Search(self.query.clone()));
             }
         });
-        ui.add_space(8.0);
-        ui.label("Navigation");
-        // The lists scroll; the panel height is the window, so long nav lists stay usable.
-        egui::ScrollArea::vertical()
-            .id_salt("nav_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for item in self.nav.clone() {
-                    let active = self.feed_title == item.title;
-                    if ui.selectable_label(active, item.title.clone()).clicked() {
-                        self.restart_trail();
-                        self.send(Cmd::OpenFeed {
-                            url: item.href.clone(),
-                            title: item.title.clone(),
-                        });
-                    }
-                }
-                ui.add_space(8.0);
-                ui.label("Shelves");
-                for shelf in self.shelves.clone() {
-                    let active = self.feed_title == shelf.title;
-                    if ui.selectable_label(active, shelf.title.clone()).clicked() {
-                        self.restart_trail();
-                        self.send(Cmd::OpenFeed {
-                            url: shelf.href.clone(),
-                            title: shelf.title.clone(),
-                        });
-                    }
-                }
-            });
-    }
-
-    fn render_books(&mut self, ui: &mut Ui) {
-        // Breadcrumbs: Root, then each opened feed; the tip is the current feed.
-        let crumbs = self.crumbs.clone();
-        let resp = Breadcrumb::new().show(ui, |bc| {
-            if crumbs.is_empty() {
-                let _ = bc.item("Root", None).current();
-            } else {
-                bc.item("Root", None);
-                for (i, c) in crumbs.iter().enumerate() {
-                    if i + 1 == crumbs.len() {
-                        let _ = bc.item(&c.title, None).current();
-                    } else {
-                        bc.item(&c.title, None);
-                    }
-                }
-            }
-        });
-        if let Some(idx) = resp.clicked {
-            if crumbs.is_empty() {
-                return;
-            }
-            if idx == 0 {
-                self.crumbs.clear();
-                self.page = 1;
-                self.first_next = None;
-                self.send(Cmd::LoadRoot);
-            } else {
-                let c = crumbs[idx - 1].clone();
-                self.crumbs.truncate(idx);
-                self.page = 1;
-                self.first_next = None;
-                self.send(Cmd::OpenFeed {
-                    url: c.url.clone(),
-                    title: c.title.clone(),
-                });
-            }
-        }
+        ui.add_space(6.0);
 
         ui.horizontal(|ui| {
             ui.label(format!("{} books", self.books.len()));
@@ -701,8 +719,6 @@ impl App {
                 ui.label(format!("{} selected", self.selected_books.len()));
             });
         }
-
-        let theme = ui.ctx().armas_theme();
 
         // Hover tints a row one notch off the pane background: lighter on a dark
         // theme, darker on a light one.
@@ -1305,7 +1321,6 @@ impl App {
             self.panels_seeded = true;
             let height = ctx.input(|i| i.content_rect().height()).max(1.0);
             let seeds = [
-                (egui::Id::from("nav"), self.nav_width),
                 (egui::Id::from("device"), self.device_width),
                 (egui::Id::from("staging"), self.staging_width),
             ];
@@ -1318,12 +1333,6 @@ impl App {
             }
         }
 
-        SidePanel::left("nav")
-            .resizable(true)
-            .min_width(MIN_NAV_WIDTH)
-            .max_width(MAX_NAV_WIDTH)
-            .default_width(self.nav_width)
-            .show(ctx, |ui| self.render_nav(ui));
         SidePanel::right("device")
             .resizable(true)
             .min_width(MIN_DEVICE_WIDTH)
@@ -1341,12 +1350,6 @@ impl App {
 
         // The widths the separators are at now, read back from egui's panel state,
         // are what the config gets on exit.
-        let nav_state = ctx.data_mut(|d| {
-            d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::from("nav"))
-        });
-        if let Some(state) = nav_state {
-            self.nav_width = state.rect.width().clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH);
-        }
         let device_state = ctx.data_mut(|d| {
             d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::from("device"))
         });

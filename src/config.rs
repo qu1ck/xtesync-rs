@@ -59,9 +59,6 @@ pub struct GuiConfig {
     pub theme: String,
     #[serde(default = "default_cover_size")]
     pub cover_size: u32,
-    /// Left (OPDS navigation) panel width in pixels, saved on exit.
-    #[serde(default = "default_nav_width")]
-    pub nav_width: f32,
     /// Right (device) panel width in pixels, saved on exit.
     #[serde(default = "default_device_width")]
     pub device_width: f32,
@@ -78,10 +75,6 @@ fn default_cover_size() -> u32 {
     crate::covers::DEFAULT_COVER_SIZE
 }
 
-fn default_nav_width() -> f32 {
-    crate::app::DEFAULT_NAV_WIDTH
-}
-
 fn default_device_width() -> f32 {
     crate::app::DEFAULT_DEVICE_WIDTH
 }
@@ -95,7 +88,6 @@ impl Default for GuiConfig {
         Self {
             theme: default_theme(),
             cover_size: default_cover_size(),
-            nav_width: default_nav_width(),
             device_width: default_device_width(),
             staging_width: default_staging_width(),
         }
@@ -228,38 +220,32 @@ mod tests {
     fn panel_widths_default_and_round_trip() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(
-            (
-                cfg.gui.nav_width,
-                cfg.gui.staging_width,
-                cfg.gui.device_width
-            ),
-            (260.0, 265.0, 300.0),
+            (cfg.gui.staging_width, cfg.gui.device_width),
+            (265.0, 300.0),
             "the panes start at the default widths"
         );
-        let cfg: Config = toml::from_str(
-            "[gui]\nnav_width = 320.0\nstaging_width = 280.0\ndevice_width = 360.0\n",
-        )
-        .unwrap();
+        let cfg: Config =
+            toml::from_str("[gui]\nstaging_width = 280.0\ndevice_width = 360.0\n").unwrap();
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
         assert_eq!(
-            (
-                back.gui.nav_width,
-                back.gui.staging_width,
-                back.gui.device_width
-            ),
-            (320.0, 280.0, 360.0),
+            (back.gui.staging_width, back.gui.device_width),
+            (280.0, 360.0),
             "the widths survive the config file"
         );
         let cfg: Config = toml::from_str("[gui]\ncover_size = 300\n").unwrap();
         assert_eq!(
-            (
-                cfg.gui.nav_width,
-                cfg.gui.staging_width,
-                cfg.gui.device_width
-            ),
-            (260.0, 265.0, 300.0),
+            (cfg.gui.staging_width, cfg.gui.device_width),
+            (265.0, 300.0),
             "a gui section without the widths fills them from the defaults"
+        );
+        // A config file written by an older build still carries gui.nav_width; serde
+        // ignores the key, so the panes fall back to their defaults.
+        let cfg: Config = toml::from_str("[gui]\nnav_width = 320.0\n").unwrap();
+        assert_eq!(
+            (cfg.gui.staging_width, cfg.gui.device_width),
+            (265.0, 300.0),
+            "the removed nav_width key does not break an existing config file"
         );
     }
 
