@@ -1,5 +1,5 @@
 //! Worker command dispatch: OPDS feeds populate the worker's book list, device
-//! refresh resolves the manual host, and uploads require a downloaded book first.
+//! refresh resolves the manual host, and uploads need a staged file.
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -13,12 +13,13 @@ use xtesync::config::Config;
 use xtesync::device::DeviceStatus;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 
-/// A feed of books answers with cover fetches (`Ev::Cover` / `Ev::NoCover`) that the
-/// command-driven assertions below do not care about; skip them.
+/// A feed of books answers with cover fetches (`Ev::Cover` / `Ev::NoCover`) and every
+/// command carries the HTTP request it made (`Ev::Http`) before its own event; the
+/// command-driven assertions below do not care about them, so skip them.
 async fn recv_non_cover(rx: &mut mpsc::Receiver<Ev>) -> Ev {
     loop {
         match rx.recv().await {
-            Some(Ev::Cover { .. } | Ev::NoCover { .. }) => continue,
+            Some(Ev::Cover { .. } | Ev::NoCover { .. } | Ev::Http { .. }) => continue,
             Some(ev) => return ev,
             None => panic!("event channel closed"),
         }
@@ -77,25 +78,26 @@ async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
 
 /// App built on the test's command channel, with App::new's startup commands drained.
 async fn app_with_drained_commands(
-    tx_cmd: &mpsc::Sender<Cmd>,
-    rx_cmd: &mut mpsc::Receiver<Cmd>,
+    tx_cmd: &mpsc::UnboundedSender<Cmd>,
+    rx_cmd: &mut mpsc::UnboundedReceiver<Cmd>,
     cfg: &Config,
 ) -> App {
     let (_ev_tx, ev_rx) = mpsc::channel::<Ev>(8);
     let app = App::new(tx_cmd.clone(), ev_rx, cfg.clone());
     assert_eq!(rx_cmd.recv().await.expect("startup 1"), Cmd::LoadRoot);
     assert_eq!(rx_cmd.recv().await.expect("startup 2"), Cmd::RefreshDevice);
+    assert_eq!(rx_cmd.recv().await.expect("startup 3"), Cmd::RescanStaging);
     app
 }
 
 #[tokio::test]
 async fn refresh_device_reports_status_from_manual_host() {
     let (cfg, targets, _tmp) = fixtures().await;
-    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
-    tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => {
             assert_eq!(s.device, "X4", "status came from the mock device");
@@ -109,7 +111,7 @@ async fn refresh_device_reports_status_from_manual_host() {
 async fn status_success_queues_a_folder_listing() {
     let (cfg, targets, tmp) = fixtures().await;
     std::fs::write(tmp.path().join("Books/One.epub"), b"PKone").expect("One.epub");
-    let (tx_cmd, mut rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
 
@@ -123,10 +125,9 @@ async fn status_success_queues_a_folder_listing() {
 
     // Give the worker the channel: resolve the device, then list a real folder.
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
-    tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
     tx_cmd
         .send(Cmd::DeviceList("/Books".to_string()))
-        .await
         .expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => assert_eq!(s.device, "X4"),
@@ -146,7 +147,7 @@ async fn status_success_queues_a_folder_listing() {
 async fn upload_requires_the_book_to_be_downloaded_first() {
     let (cfg, targets, _tmp) = fixtures().await;
     let base = cfg.opds.base_url.clone();
-    let (tx_cmd, mut rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
@@ -157,22 +158,20 @@ async fn upload_requires_the_book_to_be_downloaded_first() {
             url: format!("{base}/catalog?page=1&size=50"),
             title: "All books".to_string(),
         })
-        .await
         .expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Feed { books, .. } => assert_eq!(books.len(), 4, "mock catalog has four books"),
         other => panic!("expected Feed, got {other:?}"),
     }
-    tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => assert_eq!(s.device, "X4"),
         other => panic!("expected DeviceStatus, got {other:?}"),
     }
 
-    app.selected_books = vec![0];
-    app.send(Cmd::UploadBooks(vec![0], "/Books".to_string()));
+    app.send(Cmd::UploadStaged(vec![0], "/Books".to_string()));
     match recv_non_cover(&mut rx_ev).await {
-        Ev::Error(msg) => assert!(msg.contains("not downloaded yet"), "{msg}"),
+        Ev::Error(msg) => assert!(msg.contains("no staged file at index 0"), "{msg}"),
         other => panic!("expected an error, got {other:?}"),
     }
 }
@@ -182,7 +181,7 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
     let (cfg, targets, tmp) = fixtures().await;
     let base = cfg.opds.base_url.clone();
     let staging = cfg.staging_dir();
-    let (tx_cmd, mut rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
@@ -192,7 +191,6 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
             url: format!("{base}/catalog?page=1&size=50"),
             title: "All books".to_string(),
         })
-        .await
         .expect("send");
     match recv_non_cover(&mut rx_ev).await {
         ev @ Ev::Feed { .. } => {
@@ -201,22 +199,25 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
         }
         other => panic!("expected Feed, got {other:?}"),
     }
-    tx_cmd.send(Cmd::RefreshDevice).await.expect("send");
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::DeviceStatus(s) => assert_eq!(s.device, "X4"),
         other => panic!("expected DeviceStatus, got {other:?}"),
     }
-    tx_cmd.send(Cmd::DownloadBook(0)).await.expect("send");
+    tx_cmd.send(Cmd::DownloadSelected(vec![0])).expect("send");
     match recv_non_cover(&mut rx_ev).await {
-        Ev::Info(msg) => assert!(msg.contains("Dune"), "{msg}"),
-        other => panic!("expected Info, got {other:?}"),
+        Ev::Staged { files, msg } => {
+            assert_eq!(files[0].name, "Dune.epub", "the scan lists the download");
+            assert!(msg.contains("downloaded 1 books to staging"), "{msg}");
+        }
+        other => panic!("expected Staged, got {other:?}"),
     }
     assert!(
         staging.join("Dune.epub").is_file(),
         "downloaded book is staged"
     );
 
-    app.send(Cmd::UploadBooks(vec![0], "/Books".to_string()));
+    app.send(Cmd::UploadStaged(vec![0], "/Books".to_string()));
     match recv_non_cover(&mut rx_ev).await {
         Ev::Uploaded { dest, files, msg } => {
             assert_eq!(dest, "/Books", "the destination is refetched");
@@ -240,6 +241,111 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
 }
 
 #[tokio::test]
+async fn clear_staging_deletes_every_staged_file() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    std::fs::write(staging.join("B.epub"), b"PKb").expect("B.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+
+    tx_cmd.send(Cmd::RescanStaging).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Staged { files, msg } => {
+            assert_eq!(files.len(), 2, "both staged files are listed");
+            assert_eq!(files[0].name, "A.epub", "the scan is sorted by name");
+            assert_eq!(files[1].name, "B.epub");
+            assert_eq!(msg, "", "a plain scan carries no message");
+        }
+        other => panic!("expected Staged, got {other:?}"),
+    }
+
+    tx_cmd.send(Cmd::ClearStaging).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Staged { files, msg } => {
+            assert!(files.is_empty(), "the dir is empty after Clear: {files:?}");
+            assert_eq!(msg, "cleared 2 staged books", "{msg}");
+        }
+        other => panic!("expected Staged, got {other:?}"),
+    }
+    assert!(
+        !staging.join("A.epub").is_file() && !staging.join("B.epub").is_file(),
+        "both staged files are gone from disk"
+    );
+}
+
+#[tokio::test]
+async fn a_blank_opds_base_url_keeps_the_staging_and_device_paths_working() {
+    let (mut cfg, targets, _tmp) = fixtures().await;
+    cfg.opds.base_url = String::new();
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+
+    // The worker reports the bad config once and keeps serving the rest of the commands.
+    match rx_ev.recv().await.expect("config error") {
+        Ev::Error(msg) => assert!(msg.contains("base_url"), "{msg}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    tx_cmd.send(Cmd::RescanStaging).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Staged { files, msg } => {
+            assert_eq!(files.len(), 1, "the staging scan answers: {files:?}");
+            assert_eq!(files[0].name, "A.epub");
+            assert_eq!(msg, "", "a plain scan carries no message");
+        }
+        other => panic!("expected Staged, got {other:?}"),
+    }
+
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceStatus(s) => assert_eq!(s.device, "X4", "the device path answers"),
+        other => panic!("expected DeviceStatus, got {other:?}"),
+    }
+
+    // The commands that need the server say so, rather than hanging the worker.
+    tx_cmd.send(Cmd::LoadRoot).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Error(msg) => assert!(msg.contains("no OPDS server configured"), "{msg}"),
+        other => panic!("expected the config error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn convert_is_a_no_op_that_relists() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Staged { files, msg } => {
+            assert_eq!(files.len(), 1, "the staged file is still listed: {files:?}");
+            assert_eq!(files[0].name, "A.epub");
+            assert_eq!(msg, "conversion is not implemented", "{msg}");
+        }
+        other => panic!("expected Staged, got {other:?}"),
+    }
+    assert!(
+        staging.join("A.epub").is_file(),
+        "Convert changed nothing on disk"
+    );
+}
+
+#[tokio::test]
 async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     // `Config::file_path` reads `$XTESYNC_CONFIG`; it is process-global, so this file path is
     // fixed for the test's lifetime and no other test here uses the config file.
@@ -247,7 +353,7 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     let cfg_path = tmp.path().join("config.toml");
     let _guard = CFG_ENV.lock().await;
     unsafe { std::env::set_var("XTESYNC_CONFIG", &cfg_path) };
-    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
 
@@ -255,7 +361,6 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     new_cfg.device.upload_dir = "/Library".to_string();
     tx_cmd
         .send(Cmd::ApplyConfig(new_cfg.clone()))
-        .await
         .expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Info(msg) => assert!(msg.contains("settings applied"), "{msg}"),
@@ -267,7 +372,7 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     );
 
     // The OPDS client was rebuilt from the applied config; the catalog still loads.
-    tx_cmd.send(Cmd::LoadRoot).await.expect("send");
+    tx_cmd.send(Cmd::LoadRoot).expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Root { shelves, .. } => assert_eq!(shelves.len(), 3, "catalog reloaded"),
         other => panic!("expected Root, got {other:?}"),
@@ -276,7 +381,7 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     // Rebuild must react to a bad base_url: the old client is replaced, not kept.
     let mut bad = new_cfg.clone();
     bad.opds.base_url = "not-a-url".to_string();
-    tx_cmd.send(Cmd::ApplyConfig(bad)).await.expect("send");
+    tx_cmd.send(Cmd::ApplyConfig(bad)).expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Error(msg) => assert!(
             msg.contains("settings:") && msg.contains("not-a-url"),
@@ -343,7 +448,7 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
     let cfg_path = tmp.path().join("config.toml");
     let _guard = CFG_ENV.lock().await;
     unsafe { std::env::set_var("XTESYNC_CONFIG", &cfg_path) };
-    let (tx_cmd, mut rx_cmd) = mpsc::channel(32);
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (_tx_ev, rx_ev) = mpsc::channel(32);
     let mut app = App::new(tx_cmd.clone(), rx_ev, cfg.clone());
 
@@ -370,7 +475,7 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
     let (tx_ev, mut rx_ev) = mpsc::channel(32);
     tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
     for cmd in queued {
-        tx_cmd.send(cmd).await.expect("feed worker");
+        tx_cmd.send(cmd).expect("feed worker");
     }
     let mut found_info = false;
     for _ in 0..60 {
@@ -401,7 +506,7 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
 async fn a_slow_cover_download_does_not_block_navigation() {
     let (cfg, targets, _tmp) = fixtures().await;
     let base = cfg.opds.base_url.clone();
-    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
@@ -409,9 +514,8 @@ async fn a_slow_cover_download_does_not_block_navigation() {
     let slow = format!("{base}/1/cover?delay=5");
     tx_cmd
         .send(Cmd::FetchCover { url: slow })
-        .await
         .expect("slow cover");
-    tx_cmd.send(Cmd::LoadRoot).await.expect("load root");
+    tx_cmd.send(Cmd::LoadRoot).expect("load root");
 
     let started = std::time::Instant::now();
     let root = tokio::time::timeout(Duration::from_secs(2), recv_non_cover(&mut rx_ev))
@@ -432,20 +536,16 @@ async fn a_slow_cover_download_does_not_block_navigation() {
 async fn navigating_away_cancels_an_unwanted_cover_job() {
     let (cfg, targets, _tmp) = fixtures().await;
     let base = cfg.opds.base_url.clone();
-    let (tx_cmd, rx_cmd) = mpsc::channel(8);
+    let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
 
     let slow = format!("{base}/1/cover?delay=3");
     tx_cmd
         .send(Cmd::FetchCover { url: slow.clone() })
-        .await
         .expect("slow");
     // The feed moved on; book 1's cover is no longer wanted.
-    tx_cmd
-        .send(Cmd::CoversWanted(vec![]))
-        .await
-        .expect("unwanted");
+    tx_cmd.send(Cmd::CoversWanted(vec![])).expect("unwanted");
 
     // The mock would answer after 3 seconds; the aborted job must never report it.
     let quiet = tokio::time::timeout(Duration::from_secs(4), rx_ev.recv()).await;
@@ -459,16 +559,22 @@ async fn navigating_away_cancels_an_unwanted_cover_job() {
     let url = format!("{base}/2/cover");
     tx_cmd
         .send(Cmd::CoversWanted(vec![url.clone()]))
-        .await
         .expect("wanted");
     tx_cmd
         .send(Cmd::FetchCover { url: url.clone() })
-        .await
         .expect("fetch");
-    let ev = tokio::time::timeout(Duration::from_secs(5), rx_ev.recv())
-        .await
-        .expect("wanted cover arrives")
-        .expect("event");
+    // The job reports its HTTP request first, then the cover; the request is not what
+    // this test asserts, so skip it and take the cover.
+    let ev = loop {
+        let e = tokio::time::timeout(Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("wanted cover arrives")
+            .expect("event");
+        if matches!(e, Ev::Http { .. }) {
+            continue;
+        }
+        break e;
+    };
     match ev {
         Ev::Cover { url: u, image } => {
             assert_eq!(u, url, "the wanted cover arrives");

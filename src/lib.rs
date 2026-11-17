@@ -6,6 +6,7 @@ pub mod covers;
 pub mod device;
 pub mod discovery;
 pub mod html;
+pub mod http;
 pub mod mock;
 pub mod opds;
 pub mod tree;

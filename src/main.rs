@@ -53,7 +53,7 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse::<f64>().ok())
         .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
 
-    let (tx_cmd, rx_cmd) = tokio::sync::mpsc::channel::<xtesync::app::Cmd>(32);
+    let (tx_cmd, rx_cmd) = tokio::sync::mpsc::unbounded_channel::<xtesync::app::Cmd>();
     let (tx_ev, rx_ev) = tokio::sync::mpsc::channel::<xtesync::app::Ev>(32);
     rt.spawn(worker(
         cfg.clone(),

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 use crate::config::OpdsConfig;
+use crate::http::LastLog;
 
 /// A link inside an Atom feed or entry.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -503,6 +504,8 @@ pub struct OpdsClient {
     base_url: Url,
     username: String,
     password: String,
+    /// The last request this client made, shared across its clones.
+    last: LastLog,
 }
 
 impl OpdsClient {
@@ -518,11 +521,17 @@ impl OpdsClient {
             base_url,
             username: cfg.username.clone(),
             password: cfg.password.clone(),
+            last: LastLog::default(),
         })
     }
 
     pub fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    /// The last request this client made, shared across its clones.
+    pub fn last(&self) -> Option<crate::http::LastRequest> {
+        self.last.last()
     }
 
     /// GET with the configured HTTP Basic credentials.
@@ -541,6 +550,7 @@ impl OpdsClient {
             .await
             .with_context(|| format!("GET {url}"))?;
         let status = resp.status();
+        self.last.record("GET", url.as_str(), status.as_u16());
         if status == reqwest::StatusCode::UNAUTHORIZED {
             bail!("OPDS login failed for {url} (401); check config username/password");
         }
@@ -648,6 +658,7 @@ impl OpdsClient {
             .await
             .with_context(|| format!("GET {url}"))?;
         let status = resp.status();
+        self.last.record("GET", url.as_str(), status.as_u16());
         if !status.is_success() {
             bail!("GET {url} returned {status}");
         }

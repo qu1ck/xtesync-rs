@@ -1,5 +1,6 @@
 //! Crosspoint device HTTP client (file manipulation endpoints).
 
+use crate::http::LastLog;
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,8 @@ pub struct FileEntry {
 pub struct DeviceClient {
     http: reqwest::Client,
     base: String,
+    /// The last request this client made, shared across its clones.
+    last: LastLog,
 }
 
 impl DeviceClient {
@@ -57,11 +60,25 @@ impl DeviceClient {
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .context("building device HTTP client")?;
-        Ok(Self { http, base })
+        Ok(Self {
+            http,
+            base,
+            last: LastLog::default(),
+        })
     }
 
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// Records one finished request into the shared log.
+    fn record(&self, method: &str, url: &str, status: u16) {
+        self.last.record(method, url, status);
+    }
+
+    /// The last request this client made.
+    pub fn last(&self) -> Option<crate::http::LastRequest> {
+        self.last.last()
     }
 
     pub async fn status(&self) -> Result<DeviceStatus> {
@@ -73,6 +90,7 @@ impl DeviceClient {
             .await
             .with_context(|| format!("GET {url}"))?;
         let status = resp.status();
+        self.record("GET", &url, status.as_u16());
         if !status.is_success() {
             bail!("GET {url} returned {status}");
         }
@@ -90,6 +108,7 @@ impl DeviceClient {
             .await
             .with_context(|| format!("GET {url} path={path}"))?;
         let status = resp.status();
+        self.record("GET", &url, status.as_u16());
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             bail!("GET {url} path={path} returned {status}: {body}");
@@ -113,6 +132,7 @@ impl DeviceClient {
             .await
             .with_context(|| format!("GET {url} path={path}"))?;
         let status = resp.status();
+        self.record("GET", &url, status.as_u16());
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             bail!("GET {url} path={path} returned {status}: {body}");
@@ -150,6 +170,7 @@ impl DeviceClient {
             .await
             .with_context(|| format!("POST {url} path={dest_dir}"))?;
         let status = resp.status();
+        self.record("POST", &url, status.as_u16());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("upload of {} failed ({status}): {body}", local.display());
@@ -172,6 +193,7 @@ impl DeviceClient {
             .await
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
+        self.record("POST", &url, status.as_u16());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("delete of {paths:?} failed ({status}): {body}");
@@ -190,6 +212,7 @@ impl DeviceClient {
             .await
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
+        self.record("POST", &url, status.as_u16());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("mkdir {name} in {parent} failed ({status}): {body}");

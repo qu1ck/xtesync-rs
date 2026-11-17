@@ -4,7 +4,7 @@
 use egui::{RawInput, Vec2};
 use tokio::sync::mpsc;
 
-use xtesync::app::{App, Cmd, Ev};
+use xtesync::app::{App, Cmd, Ev, StagedFile};
 use xtesync::config::Config;
 use xtesync::device::{DeviceStatus, FileEntry};
 use xtesync::opds::{Entry, Link, Nav, Shelf};
@@ -36,6 +36,18 @@ fn book_html(title: &str, author: &str, html: &str) -> Entry {
     e
 }
 
+/// A book row that advertises an `image/thumbnail` cover link.
+fn book_with_cover(title: &str, author: &str) -> Entry {
+    let mut e = book(title, author);
+    e.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: format!("http://opds.local/covers/{title}.jpg"),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    e
+}
+
 fn status() -> DeviceStatus {
     DeviceStatus {
         version: "2.0.0".to_string(),
@@ -52,7 +64,7 @@ fn status() -> DeviceStatus {
 }
 
 fn app() -> App {
-    let (tx, _rx) = mpsc::channel(8);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let (_tx, rx) = mpsc::channel(8);
     App::new(tx, rx, Config::default())
 }
@@ -170,6 +182,13 @@ fn three_panes_show_navigation_books_and_device() {
     // The folder is open, so the cached child listing renders under it.
     app.tree = app.tree.clone().expand("/Books");
 
+    app.apply_event(Ev::Staged {
+        files: vec![StagedFile {
+            name: "Dune.epub".to_string(),
+            size: 100_000,
+        }],
+        msg: String::new(),
+    });
     let text = rendered_text(&mut app);
     assert!(
         text.contains("All books"),
@@ -185,13 +204,23 @@ fn three_panes_show_navigation_books_and_device() {
     assert!(text.contains("Books"), "device folder missing:\n{text}");
     assert!(text.contains("Dune.epub"), "device file missing:\n{text}");
     assert!(text.contains("Search books"), "search box missing:\n{text}");
+    for needle in [
+        ">>",
+        "Convert",
+        "Clear",
+        "Select all",
+        "Select none",
+        "Download",
+        "Delete",
+    ] {
+        assert!(
+            text.contains(needle),
+            "staging/device action {needle} missing:\n{text}"
+        );
+    }
     assert!(
-        text.contains("Upload 0 selected books"),
-        "upload action missing:\n{text}"
-    );
-    assert!(
-        text.contains("Delete file"),
-        "delete action missing:\n{text}"
+        text.contains("Dune.epub (97 KiB)"),
+        "staged file row missing:\n{text}"
     );
 }
 
@@ -279,7 +308,7 @@ fn device_events_cache_listings_and_queue_the_root_fetch() {
     app.apply_event(Ev::DeviceStatus(status()));
     assert_eq!(app.device_status.as_ref().expect("status").device, "X4");
     assert!(app.busy, "a status event queues the root listing");
-    assert_eq!(app.status_line, "DeviceList(\"/\")");
+    assert_eq!(app.status_line, "listing /");
 }
 
 #[test]
@@ -287,7 +316,7 @@ fn sending_a_command_marks_the_ui_busy_and_names_the_action() {
     let mut app = app();
     app.send(Cmd::DeviceList("/Books".to_string()));
     assert!(app.busy);
-    assert_eq!(app.status_line, "DeviceList(\"/Books\")");
+    assert_eq!(app.status_line, "listing /Books");
 }
 
 #[test]
@@ -310,6 +339,22 @@ fn text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
             None
         }
     })
+}
+/// The painted centre of the `needle` shape furthest right: both staging chevrons paint
+/// as `>>`, so a test picks the upload chevron by its `x`.
+fn text_center_rightmost(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+    out.shapes
+        .iter()
+        .filter_map(|clipped| {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == needle
+            {
+                Some(text.pos + text.galley.rect.size() / 2.0)
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| a.x.total_cmp(&b.x))
 }
 
 /// The anchor (top-left) and size of a painted label.
@@ -345,6 +390,90 @@ fn render(ctx: &egui::Context, app: &mut App, frames: usize) -> egui::FullOutput
     out.expect("frames rendered")
 }
 
+/// Every painted text, joined, from an already-rendered frame.
+fn painted_text(out: &egui::FullOutput) -> String {
+    out.shapes
+        .iter()
+        .filter_map(|c| {
+            if let egui::epaint::Shape::Text(t) = &c.shape {
+                Some(t.galley.text().to_string())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn status_bar_shows_the_last_request_and_the_device() {
+    let mut app = app();
+    // Order is what the worker sends: the request, then the events it answers.
+    app.apply_event(Ev::Http {
+        url: "http://opds.local/books?page=2".to_string(),
+        method: "GET".to_string(),
+        status: 200,
+    });
+    app.apply_event(Ev::DeviceStatus(status()));
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![
+            book("Dune", "Frank Herbert"),
+            book("Neuromancer", "William Gibson"),
+        ],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    assert!(
+        text.contains("2 books  GET http://opds.local/books?page=2 -> 200"),
+        "left half of the bar:\n{text}"
+    );
+    let (pos, _) = text_pos(&out, "X4 127.0.0.1 fw 2.0.0").expect("device text painted");
+    assert!(pos.x > 575.0, "device text is not right-aligned: {pos}");
+    assert!(
+        pos.y > 1040.0,
+        "device text is not in the bottom bar: {pos}"
+    );
+    assert!(
+        !text.contains("heap 123456 free, mode STA"),
+        "the device pane still shows its status text:\n{text}"
+    );
+    assert!(
+        !text.contains("-50 dBm"),
+        "the device pane still shows rssi:\n{text}"
+    );
+    assert!(
+        !text.contains("no device"),
+        "the device pane still shows the disconnected label:\n{text}"
+    );
+}
+
+#[test]
+fn the_bar_shows_no_request_before_the_first_one() {
+    let mut app = app();
+    let out = render(&egui::Context::default(), &mut app, 2);
+    let text = painted_text(&out);
+    // `App::new` sends the three startup commands, so the last one's words are showing.
+    assert!(
+        text.contains("scanning staging dir"),
+        "the bar shows the sent command in words:\n{text}"
+    );
+    assert!(
+        text.contains("no device"),
+        "the bar's disconnected text:\n{text}"
+    );
+    assert!(
+        !text.contains("->"),
+        "a request is shown before any has been made:\n{text}"
+    );
+}
+
 /// One primary-button press+release at `pos`.
 fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
     let mut events = RawInput::default();
@@ -366,14 +495,13 @@ fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
 
 #[test]
 fn clicking_save_applies_config_and_closes_the_modal() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
     unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
-    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
-    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    drain_startup(&mut rx);
     app.settings_open = true;
     app.settings_draft.opds.username = "saveduser".to_string();
 
@@ -400,14 +528,13 @@ fn clicking_save_applies_config_and_closes_the_modal() {
 
 #[test]
 fn saving_a_cover_size_clamps_it_and_drops_cached_covers() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
     unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
-    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
-    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    drain_startup(&mut rx);
     app.covers.insert(
         "http://opds.local/covers/1.jpg",
         xtesync::covers::thumbnail(
@@ -444,13 +571,11 @@ fn saving_a_cover_size_clamps_it_and_drops_cached_covers() {
     // Save applies the draft; the config file is untouched until the app exits.
     let path = tmp.path().join("config.toml");
     assert!(!path.exists(), "Save wrote the config file mid-session");
+    let cfg_at_save = app.cfg.clone();
     app.save_on_exit();
     let saved = std::fs::read_to_string(&path).expect("config file written at exit");
     assert!(saved.contains("cover_size = 1000"), "{saved}");
-    assert_eq!(
-        rx.try_recv().expect("apply"),
-        Cmd::ApplyConfig(app.cfg.clone())
-    );
+    assert_eq!(rx.try_recv().expect("apply"), Cmd::ApplyConfig(cfg_at_save));
 }
 
 #[test]
@@ -522,7 +647,7 @@ fn exiting_writes_the_config_even_without_a_worker() {
 
 /// The next command the UI sends, skipping cover announcements: the worker answers
 /// those with no event, so the command contract asserts the rest.
-fn recv_cmd(rx: &mut mpsc::Receiver<Cmd>) -> Cmd {
+fn recv_cmd(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Cmd {
     loop {
         let cmd = rx.try_recv().expect("command");
         if !matches!(cmd, Cmd::CoversWanted(_)) {
@@ -531,13 +656,19 @@ fn recv_cmd(rx: &mut mpsc::Receiver<Cmd>) -> Cmd {
     }
 }
 
-#[test]
-fn pagination_links_come_from_the_first_next_link() {
-    let (tx, mut rx) = mpsc::channel(16);
-    let (_ev_tx, ev_rx) = mpsc::channel(8);
-    let mut app = App::new(tx, ev_rx, Config::default());
+/// Consumes App::new's startup commands: LoadRoot, RefreshDevice, RescanStaging.
+fn drain_startup(rx: &mut mpsc::UnboundedReceiver<Cmd>) {
     assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
     assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    assert_eq!(rx.try_recv().expect("startup 3"), Cmd::RescanStaging);
+}
+
+#[test]
+fn pagination_links_come_from_the_first_next_link() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
         url: "http://opds.local/shelf/1?page=1&size=50".to_string(),
@@ -617,11 +748,10 @@ fn author_entry(name: &str) -> Entry {
 
 #[test]
 fn author_feed_pagination_uses_the_author_links() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
-    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    drain_startup(&mut rx);
     app.apply_event(Ev::Feed {
         title: "Authors".to_string(),
         url: "http://opds.local/authors?page=1&size=50".to_string(),
@@ -685,11 +815,10 @@ fn author_feed_pagination_uses_the_author_links() {
 
 #[test]
 fn breadcrumb_back_restores_the_page_of_that_feed() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    assert_eq!(rx.try_recv().expect("startup 1"), Cmd::LoadRoot);
-    assert_eq!(rx.try_recv().expect("startup 2"), Cmd::RefreshDevice);
+    drain_startup(&mut rx);
     let authors5 = "http://opds.local/authors?page=5&size=50";
     let authors6 = "http://opds.local/authors?page=6&size=50";
     let authors4 = "http://opds.local/authors?page=4&size=50";
@@ -759,11 +888,10 @@ fn breadcrumb_back_restores_the_page_of_that_feed() {
 
 #[test]
 fn clicking_a_breadcrumb_reopens_that_feed() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
         url: "http://opds.local/shelf/1".to_string(),
@@ -806,12 +934,11 @@ fn clicking_a_breadcrumb_reopens_that_feed() {
 }
 
 #[test]
-fn upload_button_sends_every_ticked_book() {
-    let (tx, mut rx) = mpsc::channel(16);
+fn staging_upload_button_sends_every_ticked_staged_file() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
         url: "http://opds.local/shelf/1".to_string(),
@@ -820,22 +947,37 @@ fn upload_button_sends_every_ticked_book() {
             book("Neuromancer", "William Gibson"),
             book("Foundation", "Isaac Asimov"),
         ],
-        next: None,
+        next: Some("http://opds.local/authors?page=2&size=50".to_string()),
         prev: None,
-        total: None,
-        per_page: None,
+        total: Some(6200),
+        per_page: Some(50),
     });
-    app.selected_books = vec![0, 2];
+    app.apply_event(Ev::Staged {
+        files: vec![
+            StagedFile {
+                name: "Dune.epub".to_string(),
+                size: 100_000,
+            },
+            StagedFile {
+                name: "Neuromancer.epub".to_string(),
+                size: 200_000,
+            },
+            StagedFile {
+                name: "Foundation.epub".to_string(),
+                size: 300_000,
+            },
+        ],
+        msg: String::new(),
+    });
+    app.selected_staged = vec![0, 2];
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
-    click(
-        &ctx,
-        &mut app,
-        text_center(&out, "Upload 2 selected books").expect("upload button painted"),
-    );
+    // Both staging chevrons paint as `>>`; the rightmost one uploads staged files.
+    let rightmost = text_center_rightmost(&out, ">>").expect("right chevron painted");
+    click(&ctx, &mut app, rightmost);
     assert_eq!(
         recv_cmd(&mut rx),
-        Cmd::UploadBooks(vec![0, 2], "/Books".to_string())
+        Cmd::UploadStaged(vec![0, 2], "/Books".to_string())
     );
 }
 
@@ -872,11 +1014,10 @@ fn dev_file(name: &str) -> FileEntry {
 
 #[test]
 fn clicking_a_folder_row_sets_the_upload_destination() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     device_root(&mut app);
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
@@ -893,11 +1034,10 @@ fn clicking_a_folder_row_sets_the_upload_destination() {
 
 #[test]
 fn clicking_the_root_row_uploads_to_the_device_root() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     device_root(&mut app);
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
@@ -915,11 +1055,10 @@ fn clicking_the_root_row_uploads_to_the_device_root() {
 
 #[test]
 fn clicking_a_file_row_uploads_next_to_it() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     device_root(&mut app);
     app.apply_event(Ev::DeviceFiles {
         path: "/Books".to_string(),
@@ -957,11 +1096,10 @@ fn clicking_a_file_row_uploads_next_to_it() {
 
 #[test]
 fn tree_trunks_center_under_their_parent_boxes() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     device_root(&mut app);
     app.apply_event(Ev::DeviceFiles {
         path: "/Books".to_string(),
@@ -1183,7 +1321,7 @@ fn drag_separator(ctx: &egui::Context, app: &mut App, x: f32, dx: f32) {
 
 #[test]
 fn dragging_the_separators_resizes_and_persists_the_panels() {
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1193,35 +1331,70 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
     let ctx = egui::Context::default();
     let _ = render(&ctx, &mut app, 2);
     assert_eq!(
-        (app.nav_width, app.device_width),
-        (260.0, 300.0),
+        (app.nav_width, app.staging_width, app.device_width),
+        (260.0, 265.0, 300.0),
         "the config widths drive the starting layout"
     );
 
-    // The left separator is the nav panel's right edge at x = 260; grabbing it
-    // from inside the panel and dragging 62px right grows the panel to 320.
+    // egui sizes a side panel by the pointer's distance from the panel's far edge, so
+    // each separator grab is just inside its panel and the width after a drag is the
+    // pointer's final x measured from that edge. The nav panel's far edge is x=0, so
+    // pressing at 258 and dragging 62px right leaves the pointer at 320: nav = 320.
     drag_separator(&ctx, &mut app, 258.0, 62.0);
-    assert!(
-        (app.nav_width - 320.0).abs() < 1.0,
-        "the nav panel did not follow the drag: {}",
-        app.nav_width
+    assert_eq!(
+        app.nav_width, 320.0,
+        "the nav panel did not follow the drag"
     );
 
-    // The right separator is the device pane's left edge at x = 1150 - 300 = 850;
-    // dragging 62px left grows the pane to 360.
+    // The staging panel sits between the book list and the device pane, so its
+    // separator is its left edge at 850 - 265 = 585. Pressing at 583 and dragging
+    // 122px left puts the pointer at 461, so the panel grows to 850 - 461 = 389.
+    drag_separator(&ctx, &mut app, 583.0, -122.0);
+    assert_eq!(
+        app.staging_width, 389.0,
+        "the staging panel did not follow the drag"
+    );
+
+    // The device pane's separator is its left edge at 1150 - 300 = 850, so pressing
+    // at 852 and dragging 62px left puts the pointer at 790: 1150 - 790 = 360. The
+    // book list (the central panel) absorbs the shrink; staging keeps its width.
     drag_separator(&ctx, &mut app, 852.0, -62.0);
-    assert!(
-        (app.device_width - 360.0).abs() < 1.0,
-        "the device pane did not follow the drag: {}",
-        app.device_width
+    assert_eq!(
+        app.device_width, 360.0,
+        "the device pane did not follow the drag"
+    );
+    assert_eq!(
+        app.staging_width, 389.0,
+        "the device drag changed the staging panel's width"
     );
 
-    // The drag is clamped to the separator's limits.
-    drag_separator(&ctx, &mut app, 318.0, 900.0);
-    assert!(
-        (app.nav_width - 600.0).abs() < 1.0,
-        "the nav panel is not clamped at its maximum: {}",
-        app.nav_width
+    // Staging's own limits, at both ends. The staging panel spans 401..790 (nav 320,
+    // device 360), so its separator is its left edge at x = 401. Pressing at 402 and
+    // dragging 400px left asks for 788, over the 600 maximum, so egui stops at the
+    // space left of the other panels: 1150 - 320 - 360 = 470. Dragging one panel's
+    // separator moves only that panel, so the nav pane keeps its 320.
+    drag_separator(&ctx, &mut app, 402.0, -400.0);
+    assert_eq!(
+        app.staging_width, 470.0,
+        "the staging panel ran past the space the other panels leave"
+    );
+    assert_eq!(
+        app.nav_width, 320.0,
+        "the staging drag moved the nav panel's edge"
+    );
+
+    // A right drag of the same separator (now at 790 - 470 = 320) asks for less than
+    // the 265 minimum, so the panel stops at that limit. Pressing at 330 — 10px
+    // inside the panel, clear of the nav strip that ends at 326 — keeps the nav pane
+    // at 320: the pointer's path never touches it.
+    drag_separator(&ctx, &mut app, 330.0, 400.0);
+    assert_eq!(
+        app.staging_width, 265.0,
+        "the staging panel shrank below its minimum"
+    );
+    assert_eq!(
+        app.nav_width, 320.0,
+        "the staging shrink moved the nav panel's edge"
     );
 
     // The config file is written nowhere while the app runs: startup, drags, and
@@ -1235,8 +1408,12 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
     app.save_on_exit();
     let saved = Config::load().expect("config file written at exit");
     assert_eq!(
-        (saved.gui.nav_width, saved.gui.device_width),
-        (600.0, 360.0),
+        (
+            saved.gui.nav_width,
+            saved.gui.staging_width,
+            saved.gui.device_width
+        ),
+        (320.0, 265.0, 360.0),
         "the widths the app exits with are written to the config file"
     );
 
@@ -1251,7 +1428,7 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
 
 #[test]
 fn the_config_file_is_written_only_when_the_app_exits() {
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1296,26 +1473,26 @@ fn the_config_file_is_written_only_when_the_app_exits() {
 fn config_panel_widths_are_clamped_to_the_drag_limits() {
     let mut cfg = Config::default();
     cfg.gui.nav_width = 50.0;
+    cfg.gui.staging_width = 90.0;
     cfg.gui.device_width = 900.0;
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, _rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, cfg);
     let ctx = egui::Context::default();
     let _ = render(&ctx, &mut app, 2);
     assert_eq!(
-        (app.nav_width, app.device_width),
-        (180.0, 700.0),
+        (app.nav_width, app.staging_width, app.device_width),
+        (180.0, 265.0, 700.0),
         "out-of-range config widths are clamped to the separator limits at startup"
     );
 }
 
 #[test]
 fn trunk_columns_survive_their_last_child_rows() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.apply_event(Ev::DeviceFiles {
         path: "/".to_string(),
         files: vec![dev_dir("Alpha"), dev_dir("Beta")],
@@ -1420,11 +1597,10 @@ fn trunk_columns_survive_their_last_child_rows() {
 
 #[test]
 fn trunk_stops_at_the_last_child_row() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.apply_event(Ev::DeviceFiles {
         path: "/".to_string(),
         files: vec![dev_dir("Alpha"), dev_dir("Beta")],
@@ -1537,11 +1713,10 @@ fn trunk_stops_at_the_last_child_row() {
 
 #[test]
 fn expand_box_click_fetches_the_folder_children() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     device_root(&mut app);
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
@@ -1559,11 +1734,10 @@ fn expand_box_click_fetches_the_folder_children() {
 
 #[test]
 fn new_folder_button_opens_the_name_prompt() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     device_root(&mut app);
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
@@ -1586,11 +1760,10 @@ fn new_folder_button_opens_the_name_prompt() {
 
 #[test]
 fn create_sends_mkdir_for_the_typed_name() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.new_folder_parent = "/Books".to_string();
     app.new_folder_open = true;
     app.new_folder_name = "Series".to_string();
@@ -1611,11 +1784,10 @@ fn create_sends_mkdir_for_the_typed_name() {
 
 #[test]
 fn blank_folder_name_never_reaches_the_device() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.new_folder_parent = "/Books".to_string();
     app.new_folder_open = true;
     app.new_folder_name = "   ".to_string();
@@ -1632,11 +1804,10 @@ fn blank_folder_name_never_reaches_the_device() {
 
 #[test]
 fn folder_name_with_a_slash_is_rejected_locally() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.new_folder_parent = "/Books".to_string();
     app.new_folder_open = true;
     app.new_folder_name = "a/b".to_string();
@@ -1653,11 +1824,10 @@ fn folder_name_with_a_slash_is_rejected_locally() {
 
 #[test]
 fn nav_link_clicks_replace_the_breadcrumb_trail() {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);
     let mut app = App::new(tx, ev_rx, Config::default());
-    rx.try_recv().expect("startup 1");
-    rx.try_recv().expect("startup 2");
+    drain_startup(&mut rx);
     app.apply_event(Ev::Root {
         nav: vec![Nav {
             title: "All books".to_string(),
@@ -1753,7 +1923,8 @@ fn long_summary_wraps_within_the_center_panel() {
         per_page: None,
     });
     let painted = text_rects(&mut app, 2);
-    // The center panel runs from x=260 to x=850 on a 1150px screen.
+    // The center panel runs from x=260 to x=585 on a 1150px screen (nav 260, staging
+    // 265, device 300).
     let words = ["shenanigans", "repeated", "expect"];
     let summary: Vec<(egui::Rect, String, usize)> = painted
         .into_iter()
@@ -1766,7 +1937,7 @@ fn long_summary_wraps_within_the_center_panel() {
     );
     for (r, _, _) in &summary {
         assert!(
-            r.max.x <= 850.0,
+            r.max.x <= 585.0,
             "wrapped row runs past the panel edge: x={}",
             r.max.x
         );
@@ -1807,10 +1978,10 @@ fn escaped_markup_paints_words_not_tags() {
     );
 }
 
-/// A book row with a cover: checkbox centered against the cover, enlarged title,
-/// the download button under the cover, the whole description laid out.
+/// A book row with a cover: checkbox centered against the cover, enlarged title, the
+/// middle section filling the gap, the whole description laid out, no download button.
 #[test]
-fn cover_row_places_box_centered_title_bigger_and_button_below() {
+fn cover_row_places_box_centered_title_bigger_and_middle_span() {
     use egui::epaint::Shape;
 
     let mut app = app();
@@ -1891,9 +2062,10 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
                     if r.rect.size() == egui::Vec2::new(179.0, 250.0) {
                         covers.push(r.rect);
                     }
-                    // 14x14 tick boxes in the book pane; the device pane's tree
-                    // paints its own 14x14 +/- boxes to the right of the pane.
-                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) && r.rect.max.x <= 850.0 {
+                    // 14x14 tick boxes in the book pane (x band 260..585); the device
+                    // pane's tree paints its own 14x14 +/- boxes right of x=850, and the
+                    // staging panel between them paints none.
+                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) && r.rect.max.x <= 585.0 {
                         boxes.push(r.rect);
                     }
                 }
@@ -1913,7 +2085,7 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
     // The row frame spans the whole book pane; its right border is the target.
     let row = rects
         .iter()
-        .filter(|r| r.min.x >= 260.0 && r.max.x <= 850.0 && r.width() > 500.0 && r.height() < 500.0)
+        .filter(|r| r.min.x >= 260.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
         .max_by(|a, b| a.width().total_cmp(&b.width()))
         .expect("the book row frame");
     for cover in &covers {
@@ -1936,32 +2108,12 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
             span > row.width() - 179.0 - 44.0,
             "the middle section takes all the space between the box and the cover, span {span}"
         );
-        // The download button is under the cover, inside its column.
-        let d = texts
-            .iter()
-            .find(|(r, t, _)| {
-                t == "Download" && r.min.y >= cover.max.y && r.center().x > cover.min.x
-            })
-            .expect("Download button label under this cover");
+        // Book rows lost their per-row download button; the staging panel has it.
         assert!(
-            d.0.center().x < cover.max.x,
-            "the button stays inside the cover column"
-        );
-        let btn = rects
-            .iter()
-            .find(|r| {
-                r.width() > 80.0
-                    && r.width() < 90.0
-                    && r.height() > 25.0
-                    && r.height() < 40.0
-                    && r.min.y >= cover.max.y
-            })
-            .expect("the button frame under this cover");
-        assert!(
-            (btn.center().x - cover.center().x).abs() < 2.0,
-            "the button is centered under the cover: button center {:?} vs cover center {:?}",
-            btn.center().x,
-            cover.center().x
+            !texts
+                .iter()
+                .any(|(r, t, _)| t == "Download" && r.max.x <= 585.0),
+            "no book row paints a download button in the pane: {texts:?}"
         );
     }
     // The title renders bigger than body text.
@@ -1985,18 +2137,14 @@ fn cover_row_places_box_centered_title_bigger_and_button_below() {
 }
 
 #[test]
-fn cover_less_row_still_shows_download_at_the_right_border() {
+fn container_row_shows_open_at_the_right_border() {
     use egui::epaint::Shape;
 
     let mut app = app();
     app.apply_event(Ev::Feed {
-        title: "Fantasy".to_string(),
-        url: "http://opds.local/shelf/3".to_string(),
-        books: vec![book_html(
-            "The Hobbit",
-            "J. R. R. Tolkien",
-            "<p>A hobbit's journey.</p>",
-        )],
+        title: "Authors".to_string(),
+        url: "http://opds.local/authors".to_string(),
+        books: vec![author_entry("Andy Weir")],
         next: None,
         prev: None,
         total: None,
@@ -2035,25 +2183,25 @@ fn cover_less_row_still_shows_download_at_the_right_border() {
 
     let row = rects
         .iter()
-        .filter(|r| r.min.x >= 260.0 && r.max.x <= 850.0 && r.width() > 500.0 && r.height() < 500.0)
+        .filter(|r| r.min.x >= 260.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
         .max_by(|a, b| a.width().total_cmp(&b.width()))
-        .expect("the book row frame");
-    // No cover in the feed, so the row has no cover slot; the Download button is the
-    // only thing in the right section and must sit at the right border.
-    let download = texts
+        .expect("the container row frame");
+    // A container row has no cover, so the Open button is the only thing in the right
+    // section, and it must sit at the row's right border.
+    let open = texts
         .iter()
-        .find(|(_, t)| t == "Download")
-        .expect("Download button on a cover-less row");
+        .find(|(_, t)| t == "Open")
+        .expect("Open button on the container row");
     let frame = rects
         .iter()
         .find(|r| {
-            r.width() > 80.0
-                && r.width() < 90.0
+            r.width() > 30.0
+                && r.width() < 70.0
                 && r.height() > 25.0
                 && r.height() < 40.0
-                && r.min.x > row.min.x + 400.0
+                && r.min.x > row.min.x + 200.0
         })
-        .expect("the Download button frame in the right section");
+        .expect("the Open button frame in the right section");
     assert!(
         frame.max.x >= row.max.x - 8.0,
         "the button frame hugs the row's right border, frame right {:?} vs row right {:?}",
@@ -2061,8 +2209,14 @@ fn cover_less_row_still_shows_download_at_the_right_border() {
         row.max.x
     );
     assert!(
-        download.0.center().x > row.min.x + 400.0,
+        open.0.center().x > row.min.x + 200.0,
         "the button is in the right section, not under the text"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|(r, t)| t == "Download" && r.max.x <= 585.0),
+        "no book row paints a download button: {texts:?}"
     );
     // The row stays short: no phantom cover slot.
     assert!(
@@ -2105,9 +2259,11 @@ fn hovering_a_book_row_tints_its_background() {
             .iter()
             .filter_map(|s| match &s.shape {
                 Shape::Rect(r)
-                    if r.rect.width() > 500.0
+                    if r.rect.width() > 300.0
                         && r.rect.height() > 40.0
-                        && r.rect.height() < 100.0 =>
+                        && r.rect.height() < 100.0
+                        && r.rect.min.x >= 260.0
+                        && r.rect.max.x <= 585.0 =>
                 {
                     Some((r.rect, r.fill))
                 }
@@ -2150,4 +2306,107 @@ fn hovering_a_book_row_tints_its_background() {
         clear, 1,
         "the row under the pointer tints, the other stays clear"
     );
+}
+
+#[test]
+fn a_full_page_of_books_requests_every_cover_url() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+
+    // A 50-book page, every row advertising a thumbnail, none of them cached.
+    let books: Vec<Entry> = (0..50)
+        .map(|i| book_with_cover(&format!("Book {i}"), "Author"))
+        .collect();
+    app.apply_event(Ev::Feed {
+        title: "All books".to_string(),
+        url: "http://opds.local/catalog?page=1&size=50".to_string(),
+        books,
+        next: None,
+        prev: None,
+        total: Some(50),
+        per_page: Some(50),
+    });
+
+    // The feed burst is one announcement plus one fetch per cover. A bounded command
+    // queue dropped the tail of the burst, and the dropped rows never got a cover:
+    // every advertised URL must reach the worker, in feed order.
+    let mut fetched: Vec<String> = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let Cmd::FetchCover { url } = cmd {
+            fetched.push(url);
+        }
+    }
+    let wanted: Vec<String> = app.books.iter().filter_map(|e| e.cover_url()).collect();
+    assert_eq!(wanted.len(), 50, "the feed advertises a cover per book");
+    assert_eq!(
+        fetched,
+        wanted,
+        "{} cover fetches of the page never reached the worker",
+        wanted.len() - fetched.len()
+    );
+}
+
+#[test]
+fn page_link_substitutes_the_page_parameter_only() {
+    let tpl = "http://opds.local/catalog?magicShelfId=2&page=2&size=50";
+    assert_eq!(
+        xtesync::app::page_link(tpl, 2, 3).as_deref(),
+        Some("http://opds.local/catalog?magicShelfId=2&page=3&size=50"),
+        "the shelf id is not the page: page 3 of the shelf stays on that shelf"
+    );
+    assert_eq!(
+        xtesync::app::page_link(tpl, 2, 12).as_deref(),
+        Some("http://opds.local/catalog?magicShelfId=2&page=12&size=50"),
+        "a far jump keeps the id and the size"
+    );
+    // A server that names its page parameter something else keeps working: the unique
+    // parameter carrying the page it points at is the page.
+    assert_eq!(
+        xtesync::app::page_link("http://opds.local/feed?start=2&size=50", 2, 4).as_deref(),
+        Some("http://opds.local/feed?start=4&size=50"),
+        "the page key is found by its value when there is no `page`"
+    );
+    assert_eq!(
+        xtesync::app::page_link("http://opds.local/feed?start=2&limit=2", 2, 4),
+        None,
+        "two parameters carrying the same value make the page ambiguous: no link"
+    );
+}
+
+#[test]
+fn paging_a_magic_shelf_stays_on_that_shelf() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    // The shelf page Calibre-web serves for magicShelfId=2: the next link's id and page
+    // are both 2, the value the template substitution used to target.
+    app.apply_event(Ev::Feed {
+        title: "Free use - Magic Shelf".to_string(),
+        url: "http://opds.local/catalog?magicShelfId=2".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: Some("http://opds.local/catalog?magicShelfId=2&page=2&size=50".to_string()),
+        prev: None,
+        total: Some(587),
+        per_page: Some(50),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "3").expect("page 3 painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(
+                url, "http://opds.local/catalog?magicShelfId=2&page=3&size=50",
+                "page 3 must stay on the Free use shelf, not open shelf 3"
+            );
+            assert_eq!(title, "Free use - Magic Shelf");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
 }

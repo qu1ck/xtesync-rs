@@ -1,5 +1,5 @@
-//! egui app: three panes — OPDS navigation/shelves/search on the left, the
-//! book list in the centre, the Crosspoint device pane on the right.
+//! egui app: four panes — OPDS navigation/shelves/search on the left, the book list
+//! in the centre, the staging panel, then the Crosspoint device pane on the right.
 //!
 //! All network work runs on a tokio worker task; the UI talks to it over an
 //! mpsc channel and drains events every frame.
@@ -8,6 +8,7 @@ use armas::prelude::*;
 use egui::{Context, SidePanel, Ui};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -15,18 +16,22 @@ use crate::config::Config;
 use crate::covers::CoverCache;
 use crate::device::{DeviceClient, DeviceStatus, FileEntry};
 use crate::discovery::resolve_device;
+use crate::http::LastRequest;
 use crate::opds::{Entry, Nav, OpdsClient, Shelf};
 use crate::tree::{TreeItem, TreeView};
 
-/// The left/right side panels' ids, default widths, and the drag limits of their
-/// separators. The widths live in the config file (`gui.nav_width`,
+/// The side panels' ids, default widths, and the drag limits of their separators.
+/// The widths live in the config file (`gui.nav_width`, `gui.staging_width`,
 /// `gui.device_width`) and are written when the app exits.
 pub const DEFAULT_NAV_WIDTH: f32 = 260.0;
 pub const DEFAULT_DEVICE_WIDTH: f32 = 300.0;
+pub const DEFAULT_STAGING_WIDTH: f32 = 265.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
 pub const MAX_NAV_WIDTH: f32 = 600.0;
 pub const MIN_DEVICE_WIDTH: f32 = 200.0;
 pub const MAX_DEVICE_WIDTH: f32 = 700.0;
+pub const MIN_STAGING_WIDTH: f32 = 265.0;
+pub const MAX_STAGING_WIDTH: f32 = 600.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
@@ -36,7 +41,8 @@ pub enum Cmd {
         title: String,
     },
     Search(String),
-    DownloadBook(usize),
+    /// Download every ticked book (indexes into the worker's feed list) into staging.
+    DownloadSelected(Vec<usize>),
     /// Fetch + thumbnail one cover image; answered by `Ev::Cover` or `Ev::NoCover`.
     FetchCover {
         url: String,
@@ -46,8 +52,14 @@ pub enum Cmd {
     CoversWanted(Vec<String>),
     RefreshDevice,
     DeviceList(String),
-    /// Upload every selected book to `dest` (the folder picked in the tree).
-    UploadBooks(Vec<usize>, String),
+    /// Scan the staging dir; answered by `Ev::Staged`.
+    RescanStaging,
+    /// Convert every staged book. No-op for now: re-scans and reports.
+    ConvertStaged,
+    /// Delete every file in the staging dir.
+    ClearStaging,
+    /// Upload every ticked staged file to `dest` (the folder picked in the tree).
+    UploadStaged(Vec<usize>, String),
     /// Download / delete one device file by its full device path.
     DeviceDownload(String),
     DeviceDelete(String),
@@ -84,6 +96,11 @@ pub enum Ev {
         files: Vec<FileEntry>,
         msg: String,
     },
+    /// The staging dir as just scanned (sorted by name), plus the message to show.
+    Staged {
+        files: Vec<StagedFile>,
+        msg: String,
+    },
     Info(String),
     Warn(String),
     Error(String),
@@ -95,6 +112,14 @@ pub enum Ev {
     /// The cover fetch failed (404, non-image); the url is never requested again.
     NoCover {
         url: String,
+    },
+    /// The last HTTP request the worker made: verb, URL, response code. Sent before the
+    /// command's own event, so the status bar updates in the same drain pass and the
+    /// command event stays the one that clears `pending`.
+    Http {
+        url: String,
+        method: String,
+        status: u16,
     },
 }
 
@@ -112,8 +137,44 @@ pub struct Crumb {
     pub url: String,
 }
 
+/// One file in the staging dir, as the scan last saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFile {
+    pub name: String,
+    pub size: u64,
+}
+
+/// What the status bar shows while a command is in flight: the action in words, not the
+/// `Debug` form of `Cmd` (`DeviceList("/")` reads badly in a status line).
+fn status_words(cmd: &Cmd) -> String {
+    match cmd {
+        Cmd::LoadRoot => "loading catalog root".to_string(),
+        Cmd::OpenFeed { title, .. } => format!("opening {title}"),
+        Cmd::Search(q) => format!("searching {q}"),
+        Cmd::DownloadSelected(idxs) => format!("downloading {} books", idxs.len()),
+        Cmd::FetchCover { .. } => "fetching cover".to_string(),
+        Cmd::CoversWanted(_) => "covers wanted".to_string(),
+        Cmd::RefreshDevice => "discovering device".to_string(),
+        Cmd::DeviceList(path) => format!("listing {path}"),
+        Cmd::RescanStaging => "scanning staging dir".to_string(),
+        Cmd::ConvertStaged => "converting staged books".to_string(),
+        Cmd::ClearStaging => "clearing staging dir".to_string(),
+        Cmd::UploadStaged(idxs, dest) => format!("uploading {} books to {dest}", idxs.len()),
+        Cmd::DeviceDownload(path) => {
+            format!("downloading {}", path.rsplit('/').next().unwrap_or(path))
+        }
+        Cmd::DeviceDelete(path) => format!("deleting {path}"),
+        Cmd::DeviceMkdir(parent, name) => format!("creating folder {name} in {parent}"),
+        Cmd::ApplyConfig(_) => "applying settings".to_string(),
+    }
+}
+
 pub struct App {
-    tx: mpsc::Sender<Cmd>,
+    /// Commands to the worker, on an unbounded channel. A feed burst is one
+    /// `FetchCover` per advertised cover — a 50-book page sends 51 commands in one
+    /// frame — and a bounded queue drops the tail of that burst silently, so the last
+    /// rows of the page never get their covers.
+    tx: mpsc::UnboundedSender<Cmd>,
     rx: mpsc::Receiver<Ev>,
     /// Applied config; the worker gets a clone via `Cmd::ApplyConfig`.
     pub cfg: Config,
@@ -121,6 +182,8 @@ pub struct App {
     /// panel state every frame, and written to the config file when the app exits.
     pub nav_width: f32,
     pub device_width: f32,
+    /// Live staging panel width, seeded from `gui.staging_width`.
+    pub staging_width: f32,
     /// The config as last written to the config file: the file loaded at startup,
     /// then the config after every exit write. `save_on_exit` writes the file only
     /// when the live config differs from it.
@@ -148,6 +211,10 @@ pub struct App {
     pub books: Vec<Entry>,
     /// Indexes of books ticked for upload (ascending order of clicks).
     pub selected_books: Vec<usize>,
+    /// Staged files, sorted by name, as the worker last scanned them.
+    pub staged: Vec<StagedFile>,
+    /// Indexes into `staged` ticked for upload.
+    pub selected_staged: Vec<usize>,
     /// Breadcrumb trail: the root is implicit; each entry is one opened feed.
     pub crumbs: Vec<Crumb>,
     /// 1-based page of the current feed, tracked from the next/prev clicks.
@@ -172,6 +239,11 @@ pub struct App {
     /// The tree widget; its expand and selection state persists across frames.
     pub tree: TreeView,
     pub status_line: String,
+    /// The last HTTP request the worker reported: verb, URL, response code. `last_url`
+    /// empty means no request has been reported since startup.
+    pub last_url: String,
+    pub last_method: String,
+    pub last_status: u16,
     pub busy: bool,
     /// Decoded cover thumbnails, LRU-evicted once the total pixel bytes exceed
     /// `covers::CACHE_LIMIT` (200 MB).
@@ -191,7 +263,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tx: mpsc::Sender<Cmd>, rx: mpsc::Receiver<Ev>, cfg: Config) -> Self {
+    pub fn new(tx: mpsc::UnboundedSender<Cmd>, rx: mpsc::Receiver<Ev>, cfg: Config) -> Self {
         let upload_dir = cfg.device.upload_dir.clone();
         let mut app = Self {
             tx,
@@ -202,6 +274,10 @@ impl App {
                 .gui
                 .device_width
                 .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH),
+            staging_width: cfg
+                .gui
+                .staging_width
+                .clamp(MIN_STAGING_WIDTH, MAX_STAGING_WIDTH),
             saved_config: cfg.clone(),
             panels_seeded: false,
             cover_size_text: cfg.cover_size().to_string(),
@@ -217,6 +293,8 @@ impl App {
             shelves: Vec::new(),
             feed_title: String::from("OPDS"),
             selected_books: Vec::new(),
+            staged: Vec::new(),
+            selected_staged: Vec::new(),
             crumbs: Vec::new(),
             page: 1,
             next_page: None,
@@ -232,6 +310,9 @@ impl App {
             selected_file: None,
             tree: TreeView::new().expand("/"),
             status_line: String::from("idle"),
+            last_url: String::new(),
+            last_method: String::new(),
+            last_status: 0,
             busy: false,
             pending: 0,
             quit_after: None,
@@ -239,9 +320,10 @@ impl App {
             covers: CoverCache::default(),
             hovered_book: None,
         };
-        // Startup: load the OPDS root and probe the device.
+        // Startup: load the OPDS root, probe the device, and list the staging dir.
         app.send(Cmd::LoadRoot);
         app.send(Cmd::RefreshDevice);
+        app.send(Cmd::RescanStaging);
         app
     }
 
@@ -250,12 +332,12 @@ impl App {
         // `CoversWanted` is a fire-and-forget announcement; the worker answers it with no
         // event, so it must not count as a pending command.
         if matches!(cmd, Cmd::CoversWanted(_)) {
-            let _ = self.tx.try_send(cmd);
+            let _ = self.tx.send(cmd);
             return;
         }
         self.busy = true;
-        self.status_line = format!("{cmd:?}");
-        if self.tx.try_send(cmd).is_ok() {
+        self.status_line = status_words(&cmd);
+        if self.tx.send(cmd).is_ok() {
             self.pending += 1;
         }
     }
@@ -279,6 +361,7 @@ impl App {
     pub fn save_on_exit(&mut self) {
         self.cfg.gui.nav_width = self.nav_width;
         self.cfg.gui.device_width = self.device_width;
+        self.cfg.gui.staging_width = self.staging_width;
         if self.cfg == self.saved_config {
             return;
         }
@@ -379,6 +462,15 @@ impl App {
             Ev::NoCover { url } => {
                 self.covers.mark_failed(&url);
             }
+            Ev::Http {
+                url,
+                method,
+                status,
+            } => {
+                self.last_url = url;
+                self.last_method = method;
+                self.last_status = status;
+            }
             Ev::DeviceStatus(status) => {
                 self.status_line = format!(
                     "device {} fw {} heap {} uptime {}",
@@ -401,9 +493,27 @@ impl App {
                 self.toasts.toast(msg);
                 self.busy = false;
             }
+            Ev::Staged { files, msg } => {
+                let n = files.len();
+                self.staged = files;
+                // Indexes are positional against a sorted scan: a scan that shrank the
+                // dir drops ticks that no longer point at a file.
+                self.selected_staged.retain(|i| *i < n);
+                if msg.is_empty() {
+                    self.status_line = format!("{n} staged");
+                } else {
+                    self.status_line = msg.clone();
+                    self.toasts.toast(msg);
+                }
+                self.busy = false;
+            }
             Ev::Info(msg) => {
                 self.status_line = msg.clone();
                 self.toasts.toast(msg);
+                // A device download lands in the staging dir, so the scan refreshes.
+                if self.status_line.starts_with("downloaded ") {
+                    self.send(Cmd::RescanStaging);
+                }
                 self.busy = false;
             }
             Ev::Warn(msg) => {
@@ -517,20 +627,65 @@ impl App {
             ui.label(format!("page {}", self.page));
         });
 
-        // Paging: arms' Pagination. Total pages come from the feed's advertised
-        // total/itemsPerPage; each page's link is generated from the first `next` link
-        // the server returned, so jumping straight to page 782 needs no hopping.
+        // Paging. Total pages come from the feed's advertised total/itemsPerPage; each
+        // page's link is generated from the first `next` link the server returned, so
+        // jumping straight to page 782 needs no hopping. The row is laid out by hand:
+        // arms' `Pagination` allocates a fixed ~500px row (Previous, five numbers,
+        // Next) that overflows a narrow pane and grows the panel, so the number of
+        // visible page buttons follows the pane's width.
         let total_pages = self
             .total
             .zip(self.per_page)
             .map(|(t, p)| t.div_ceil(p))
             .unwrap_or(1);
         if total_pages > 1 {
-            let resp = Pagination::new(self.page, total_pages).show(ui);
-            if resp.changed && resp.page != self.page {
-                self.page = resp.page;
+            let row_w = ui.available_width();
+            let num_w = 44.0;
+            let gap = ui.spacing().item_spacing.x;
+            let slots = ((row_w - gap) / (num_w + gap) - 2.0).floor().max(1.0) as usize;
+            let end = ((self.page.saturating_sub(slots / 2)).clamp(1, total_pages) + slots - 1)
+                .min(total_pages);
+            let start = end.saturating_sub(slots - 1).max(1);
+            let mut clicked = None;
+            ui.horizontal(|ui| {
+                if self.page > 1
+                    && Button::new("<<")
+                        .min_width(num_w)
+                        .size(ButtonSize::Small)
+                        .show(ui)
+                        .clicked()
+                {
+                    clicked = Some(self.page - 1);
+                }
+                for p in start..=end {
+                    let current = p == self.page;
+                    let btn = Button::new(p.to_string())
+                        .variant(if current {
+                            ButtonVariant::Outlined
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .min_width(num_w)
+                        .size(ButtonSize::Small)
+                        .show(ui);
+                    if btn.clicked() && !current {
+                        clicked = Some(p);
+                    }
+                }
+                if self.page < total_pages
+                    && Button::new(">>")
+                        .min_width(num_w)
+                        .size(ButtonSize::Small)
+                        .show(ui)
+                        .clicked()
+                {
+                    clicked = Some(self.page + 1);
+                }
+            });
+            if let Some(p) = clicked {
+                self.page = p;
                 if let Some((tpl, from)) = self.first_next.clone()
-                    && let Some(url) = page_link(&tpl, from, resp.page)
+                    && let Some(url) = page_link(&tpl, from, p)
                 {
                     self.send(Cmd::OpenFeed {
                         url,
@@ -544,16 +699,6 @@ impl App {
         if !self.selected_books.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(format!("{} selected", self.selected_books.len()));
-                if Button::new("Send to device")
-                    .size(ButtonSize::Small)
-                    .show(ui)
-                    .clicked()
-                {
-                    self.send(Cmd::UploadBooks(
-                        self.selected_books.clone(),
-                        self.device_path.clone(),
-                    ));
-                }
             });
         }
 
@@ -570,8 +715,11 @@ impl App {
             )
         };
         let hover_bg = shade(theme.colors.background, if dark { 1.08 } else { 0.92 });
+        // The status bar is a separate panel, so the list fills the whole central pane.
+        let list_h = ui.available_height();
         egui::ScrollArea::vertical()
             .id_salt("book_list")
+            .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, entry) in self.books.clone().into_iter().enumerate() {
@@ -592,8 +740,8 @@ impl App {
                         .show(ui, |ui| {
                             // Three sections: checkbox at the left, title and full
                             // description in the middle, which grows to absorb every
-                            // spare pixel, and the cover with the download button
-                            // under it, hugging the right border.
+                            // spare pixel, and the cover — the Open button on a feed
+                            // link row — hugging the right border.
                             let cover_url = entry.cover_url();
                             let cover = cover_url.as_deref().and_then(|u| self.covers.get(u));
                             let cover_w = cover.as_ref().map(|c| c.size[0] as f32).unwrap_or(0.0);
@@ -608,7 +756,7 @@ impl App {
                             let button_w = ui
                                 .painter()
                                 .layout_no_wrap(
-                                    "Download".to_string(),
+                                    "Open".to_string(),
                                     label_font,
                                     egui::Color32::PLACEHOLDER,
                                 )
@@ -685,15 +833,7 @@ impl App {
                                             );
                                             ui.add(egui::Image::from_texture(&tex));
                                         }
-                                        if open.is_none() {
-                                            if Button::new("Download")
-                                                .size(ButtonSize::Small)
-                                                .show(ui)
-                                                .clicked()
-                                            {
-                                                self.send(Cmd::DownloadBook(i));
-                                            }
-                                        } else if let Some(url) = open.clone()
+                                        if let Some(url) = open.clone()
                                             && Button::new("Open")
                                                 .size(ButtonSize::Small)
                                                 .show(ui)
@@ -728,6 +868,76 @@ impl App {
             });
     }
 
+    /// Staging panel: the chevrons move books between the feed, the staging dir, and
+    /// the device; the list fills the panel's middle, the bottom row clears and ticks.
+    fn render_staging(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if Button::new(">>").size(ButtonSize::Small).show(ui).clicked() {
+                self.send(Cmd::DownloadSelected(self.selected_books.clone()));
+            }
+            if Button::new("Convert")
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+            {
+                self.send(Cmd::ConvertStaged);
+            }
+            if Button::new(">>").size(ButtonSize::Small).show(ui).clicked() {
+                self.send(Cmd::UploadStaged(
+                    self.selected_staged.clone(),
+                    self.device_path.clone(),
+                ));
+            }
+        });
+        ui.add_space(6.0);
+        let staged = self.staged.clone();
+        // The list fills the panel down to the bottom action row; arms' small buttons
+        // are 32px tall, so the row reserves 34px.
+        let list_h = (ui.available_height() - 34.0).max(24.0);
+        egui::ScrollArea::vertical()
+            .id_salt("staging_list")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, f) in staged.iter().enumerate() {
+                    let ticked = self.selected_staged.contains(&i);
+                    let label = format!("{} ({} KiB)", f.name, f.size / 1024);
+                    if ui.selectable_label(ticked, label).clicked() {
+                        if ticked {
+                            self.selected_staged.retain(|x| *x != i);
+                        } else {
+                            self.selected_staged.push(i);
+                        }
+                    }
+                }
+            });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if Button::new("Clear")
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+            {
+                self.send(Cmd::ClearStaging);
+            }
+            if Button::new("Select all")
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+            {
+                self.selected_staged = (0..self.staged.len()).collect();
+            }
+            if Button::new("Select none")
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+            {
+                self.selected_staged.clear();
+            }
+        });
+    }
+
     fn render_device(&mut self, ui: &mut Ui) {
         ui.heading("Device");
         if Button::new("Discover + refresh")
@@ -736,15 +946,6 @@ impl App {
             .clicked()
         {
             self.send(Cmd::RefreshDevice);
-        }
-        match &self.device_status {
-            Some(s) => {
-                ui.label(format!("{} fw {} ({} dBm)", s.device, s.version, s.rssi));
-                ui.label(format!("heap {} free, mode {}", s.free_heap, s.mode));
-            }
-            None => {
-                ui.label("no device");
-            }
         }
         ui.label(format!("upload destination: {}", self.device_path));
         // The device root is a row of its own: clicking it sets the upload destination
@@ -760,7 +961,16 @@ impl App {
                 }
             })
         }));
-        self.tree = self.tree.clone().items(items);
+        // The tree fills the panel down to the bottom action row; arms' small buttons
+        // are 32px tall, so the row reserves 34px.
+        let row_h = 34.0;
+        let tree_h = (ui.available_height() - row_h).max(24.0);
+        self.tree = self
+            .tree
+            .clone()
+            .items(items)
+            .width(ui.available_width())
+            .height(tree_h);
         let resp = self.tree.show(ui);
         // The +/- box reports the folder it toggled; the worker fetches its children
         // and the next frame paints them under it.
@@ -794,33 +1004,20 @@ impl App {
                 self.status_line = format!("selected: {path}, uploads to {parent}");
             }
         }
-        let n = self.selected_books.len();
-
-        // The prompt targets the folder last clicked in the tree (the upload destination).
-        if Button::new("New folder")
-            .size(ButtonSize::Small)
-            .show(ui)
-            .clicked()
-        {
-            self.new_folder_parent = self.device_path.clone();
-            self.new_folder_name = String::new();
-            self.new_folder_open = true;
-            self.new_folder_opened_frame = self.frame;
-        }
-        // One row per action pair: the 300px panel clips a three-button row.
-        if Button::new(format!("Upload {n} selected books"))
-            .size(ButtonSize::Small)
-            .show(ui)
-            .clicked()
-            && n > 0
-        {
-            self.send(Cmd::UploadBooks(
-                self.selected_books.clone(),
-                self.device_path.clone(),
-            ));
-        }
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if Button::new("Download file")
+            // The prompt targets the folder last clicked in the tree (the upload destination).
+            if Button::new("New folder")
+                .size(ButtonSize::Small)
+                .show(ui)
+                .clicked()
+            {
+                self.new_folder_parent = self.device_path.clone();
+                self.new_folder_name = String::new();
+                self.new_folder_open = true;
+                self.new_folder_opened_frame = self.frame;
+            }
+            if Button::new("Download")
                 .size(ButtonSize::Small)
                 .show(ui)
                 .clicked()
@@ -828,7 +1025,7 @@ impl App {
             {
                 self.send(Cmd::DeviceDownload(p));
             }
-            if Button::new("Delete file")
+            if Button::new("Delete")
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Small)
                 .show(ui)
@@ -1078,6 +1275,29 @@ impl App {
                 }
             });
         });
+        // The status bar is one row: the pane's status text with the last request on the
+        // left, the device on the right. Declared before the side panels so it spans the
+        // whole window width.
+        let right = match &self.device_status {
+            Some(s) => format!("{} {} fw {}", s.device, s.ip, s.version),
+            None => "no device".to_string(),
+        };
+        let left = if self.last_url.is_empty() {
+            self.status_line.clone()
+        } else {
+            format!(
+                "{}  {} {} -> {}",
+                self.status_line, self.last_method, self.last_url, self.last_status
+            )
+        };
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(left);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(right);
+                });
+            });
+        });
         // The config supplies the starting widths. egui persists each panel's state
         // by id, so seeding here replaces whatever eframe's storage file kept, and
         // the config stays the single source of the layout.
@@ -1087,6 +1307,7 @@ impl App {
             let seeds = [
                 (egui::Id::from("nav"), self.nav_width),
                 (egui::Id::from("device"), self.device_width),
+                (egui::Id::from("staging"), self.staging_width),
             ];
             for (id, width) in seeds {
                 let rect =
@@ -1109,6 +1330,14 @@ impl App {
             .max_width(MAX_DEVICE_WIDTH)
             .default_width(self.device_width)
             .show(ctx, |ui| self.render_device(ui));
+        // `device` is shown first, so it stays the outermost right panel and staging
+        // lands between the central book list and the device panel.
+        SidePanel::right("staging")
+            .resizable(true)
+            .min_width(MIN_STAGING_WIDTH)
+            .max_width(MAX_STAGING_WIDTH)
+            .default_width(self.staging_width)
+            .show(ctx, |ui| self.render_staging(ui));
 
         // The widths the separators are at now, read back from egui's panel state,
         // are what the config gets on exit.
@@ -1124,11 +1353,18 @@ impl App {
         if let Some(state) = device_state {
             self.device_width = state.rect.width().clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH);
         }
+        let staging_state = ctx.data_mut(|d| {
+            d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::from("staging"))
+        });
+        if let Some(state) = staging_state {
+            self.staging_width = state
+                .rect
+                .width()
+                .clamp(MIN_STAGING_WIDTH, MAX_STAGING_WIDTH);
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             self.render_books(ui);
-            ui.add_space(6.0);
-            ui.label(self.status_line.clone());
         });
         self.render_settings(ctx);
         self.render_new_folder(ctx);
@@ -1177,6 +1413,8 @@ impl eframe::App for App {
 #[derive(Default)]
 pub struct WorkerState {
     books: Vec<Entry>,
+    /// Staged files as the last scan saw them, so upload indexes resolve.
+    staged: Vec<StagedFile>,
     /// Cached device folder listings (path -> children) for the tree.
     listings: HashMap<String, Vec<FileEntry>>,
     client: Option<DeviceClient>,
@@ -1186,15 +1424,17 @@ pub struct WorkerState {
 pub async fn worker(
     cfg: Config,
     targets: Vec<SocketAddr>,
-    mut rx: mpsc::Receiver<Cmd>,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
     tx: mpsc::Sender<Ev>,
 ) {
     let mut cfg = cfg;
     let mut opds = match OpdsClient::new(&cfg.opds) {
-        Ok(c) => c,
+        Ok(c) => Some(c),
         Err(e) => {
+            // A blank or bad `base_url` must not end the worker: the device and staging
+            // commands keep answering, and the OPDS ones report the config problem.
             let _ = tx.send(Ev::Error(e.to_string())).await;
-            return;
+            None
         }
     };
     let mut state = WorkerState::default();
@@ -1207,13 +1447,19 @@ pub async fn worker(
                 if jobs.contains_key(&url) {
                     continue;
                 }
-                let client = opds.clone();
+                let Some(client) = opds.clone() else {
+                    // Nothing to fetch with: report the cover as missing so the row
+                    // stops asking for it.
+                    let _ = tx.send(Ev::NoCover { url }).await;
+                    continue;
+                };
                 let size = cfg.cover_size();
                 let tx = tx.clone();
                 let job_url = url.clone();
                 let handle = tokio::spawn(async move {
-                    let ev = cover_event(client, job_url, size).await;
-                    let _ = tx.send(ev).await;
+                    for ev in cover_event(client, job_url, size).await {
+                        let _ = tx.send(ev).await;
+                    }
                 });
                 jobs.insert(url, handle);
             }
@@ -1226,7 +1472,20 @@ pub async fn worker(
                 jobs.retain(|u, _| urls.contains(u));
             }
             cmd => {
-                let ev = run(&mut cfg, &targets, &mut opds, &mut state, cmd).await;
+                let started = std::time::Instant::now();
+                let (ev, rec) = run(&mut cfg, &targets, &mut opds, &mut state, cmd, started).await;
+                if let Some(r) = rec
+                    && tx
+                        .send(Ev::Http {
+                            url: r.url,
+                            method: r.method,
+                            status: r.status,
+                        })
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
                 if tx.send(ev).await.is_err() {
                     break;
                 }
@@ -1236,11 +1495,14 @@ pub async fn worker(
 }
 
 /// One cover job: fetch the bytes, then decode and scale off the runtime's worker threads.
-async fn cover_event(client: OpdsClient, url: String, size: u32) -> Ev {
+/// Reports the HTTP request first, so the status bar's last request matches the cover
+/// event that follows it.
+async fn cover_event(client: OpdsClient, url: String, size: u32) -> Vec<Ev> {
+    let started = std::time::Instant::now();
     let Ok(u) = url::Url::parse(&url) else {
-        return Ev::NoCover { url };
+        return vec![Ev::NoCover { url }];
     };
-    match client.bytes(&u).await {
+    let ev = match client.bytes(&u).await {
         Ok(bytes) => {
             let decoded =
                 tokio::task::spawn_blocking(move || crate::covers::thumbnail(&bytes, size)).await;
@@ -1250,7 +1512,17 @@ async fn cover_event(client: OpdsClient, url: String, size: u32) -> Ev {
             }
         }
         Err(_) => Ev::NoCover { url },
+    };
+    let mut out: Vec<Ev> = Vec::new();
+    if let Some(r) = client.last().filter(|r| r.at > started) {
+        out.push(Ev::Http {
+            url: r.url,
+            method: r.method,
+            status: r.status,
+        });
     }
+    out.push(ev);
+    out
 }
 
 /// Builds `Ev::Feed` from a fetched feed: its URL, paging links, and the advertised totals.
@@ -1270,16 +1542,34 @@ fn feed_event(title: String, url: &url::Url, feed: crate::opds::Feed) -> Ev {
     }
 }
 
-/// Page `n`'s link, generated from the first `next` link: the query parameter whose value
-/// is `from` (the page that link points at) gets `n` substituted; path, size, and any
-/// search terms stay untouched.
+/// Page `n`'s link, generated from the first `next` link: the page parameter gets `n`
+/// substituted and everything else in the URL stays as the server wrote it. The page
+/// parameter is the conventional `page` key when the link has one, and otherwise the key
+/// whose value is `from` (the page that link points at). Matching on the value alone is
+/// unsafe: a Calibre magic shelf sends
+/// `catalog?magicShelfId=2&page=2&size=50`, where the shelf id and the page are both 2,
+/// so a value match rewrote the id — page 3 of the "Free use" shelf opened shelf 3.
 pub fn page_link(next: &str, from: usize, n: usize) -> Option<String> {
     let mut u = url::Url::parse(next).ok()?;
     let query = u.query()?.to_string();
+    let key = u
+        .query_pairs()
+        .into_owned()
+        .find(|(k, _)| k == "page")
+        .map(|(k, _)| k)
+        .or_else(|| {
+            let hits: Vec<String> = u
+                .query_pairs()
+                .into_owned()
+                .filter(|(_, v)| v.parse::<usize>() == Ok(from))
+                .map(|(k, _)| k)
+                .collect();
+            (hits.len() == 1).then(|| hits[0].clone())
+        })?;
     let parts: Vec<String> = query
         .split('&')
         .map(|kv| match kv.split_once('=') {
-            Some((k, v)) if v.parse::<usize>() == Ok(from) => format!("{k}={n}"),
+            Some((k, _)) if k == key.as_str() => format!("{k}={n}"),
             _ => kv.to_string(),
         })
         .collect();
@@ -1305,6 +1595,42 @@ fn join_device_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// The fresher of the two clients' last-request records, when this command made one. The
+/// record's completion time is compared with `started`, so a command that sent no request
+/// (staging scans, `ApplyConfig`) never reports the previous command's URL.
+fn freshest(
+    opds: Option<&OpdsClient>,
+    device: Option<&DeviceClient>,
+    started: std::time::Instant,
+) -> Option<LastRequest> {
+    let opds = opds.and_then(OpdsClient::last);
+    let device = device.and_then(DeviceClient::last);
+    let best = match (opds, device) {
+        (Some(a), Some(b)) => Some(if a.at > b.at { a } else { b }),
+        (a, b) => a.or(b),
+    };
+    best.filter(|r| r.at > started)
+}
+
+/// The staging dir's files, sorted by name; a missing dir scans as empty, and
+/// subdirectories are skipped (the staging dir is flat).
+fn scan_staging(dir: &Path) -> std::io::Result<Vec<StagedFile>> {
+    let mut files = Vec::new();
+    if dir.exists() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                files.push(StagedFile {
+                    name: entry.file_name().to_string_lossy().to_string(),
+                    size: entry.metadata()?.len(),
+                });
+            }
+        }
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
 /// The folder a device path lives in: `/Books/a.epub` -> `/Books`, `/a.epub` -> `/`.
 fn parent_of(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
@@ -1317,51 +1643,70 @@ fn parent_of(path: &str) -> String {
 async fn run(
     cfg: &mut Config,
     targets: &[SocketAddr],
-    opds: &mut OpdsClient,
+    opds: &mut Option<OpdsClient>,
     state: &mut WorkerState,
     cmd: Cmd,
-) -> Ev {
-    match cmd {
+    started: std::time::Instant,
+) -> (Ev, Option<LastRequest>) {
+    // The commands that need the server report the config problem when there is none,
+    // so a blank `base_url` leaves the device and staging paths working.
+    macro_rules! opds_client {
+        () => {
+            match opds.as_mut() {
+                Some(c) => c,
+                None => return (Ev::Error("no OPDS server configured".to_string()), None),
+            }
+        };
+    }
+    let ev = match cmd {
         // Cover jobs never reach `run`; the worker loop dispatches them to the pool.
         Cmd::FetchCover { .. } | Cmd::CoversWanted(_) => {
             Ev::Warn("cover jobs are dispatched by the worker loop".to_string())
         }
-        Cmd::LoadRoot => match opds.browse().await {
-            Ok((nav, shelves)) => Ev::Root { nav, shelves },
-            Err(e) => Ev::Error(e.to_string()),
-        },
-        Cmd::OpenFeed { url, title } => match url::Url::parse(&url) {
-            Ok(u) => match opds.feed(&u).await {
-                Ok(feed) => {
-                    state.books = feed.entries.clone();
-                    feed_event(title, &u, feed)
-                }
+        Cmd::LoadRoot => {
+            let opds = opds_client!();
+            match opds.browse().await {
+                Ok((nav, shelves)) => Ev::Root { nav, shelves },
                 Err(e) => Ev::Error(e.to_string()),
-            },
-            Err(e) => Ev::Error(format!("bad feed url {url}: {e}")),
-        },
-        Cmd::Search(q) => match opds.search(&q).await {
-            Ok((u, feed)) => {
-                state.books = feed.entries.clone();
-                feed_event(format!("Search: {q}"), &u, feed)
-            }
-            Err(e) => Ev::Error(e.to_string()),
-        },
-        Cmd::DownloadBook(i) => {
-            let Some(entry) = state.books.get(i).cloned() else {
-                return Ev::Warn(format!("no book at index {i}"));
-            };
-            match opds.download(&entry, &cfg.staging_dir()).await {
-                Ok(path) => Ev::Info(format!("downloaded {} -> {}", entry.title, path.display())),
-                Err(e) => Ev::Error(format!("download of {} failed: {e}", entry.title)),
             }
         }
-        Cmd::UploadBooks(idxs, dest) => {
-            let Some(client) = state.client.as_ref() else {
-                return Ev::Warn("no device resolved".to_string());
-            };
+        Cmd::OpenFeed { url, title } => {
+            let opds = opds_client!();
+            match url::Url::parse(&url) {
+                Ok(u) => match opds.feed(&u).await {
+                    Ok(feed) => {
+                        state.books = feed.entries.clone();
+                        feed_event(title, &u, feed)
+                    }
+                    Err(e) => Ev::Error(e.to_string()),
+                },
+                Err(e) => Ev::Error(format!("bad feed url {url}: {e}")),
+            }
+        }
+        Cmd::Search(q) => {
+            let opds = opds_client!();
+            match opds.search(&q).await {
+                Ok((u, feed)) => {
+                    state.books = feed.entries.clone();
+                    feed_event(format!("Search: {q}"), &u, feed)
+                }
+                Err(e) => Ev::Error(e.to_string()),
+            }
+        }
+        Cmd::RescanStaging => match scan_staging(&cfg.staging_dir()) {
+            Ok(files) => {
+                state.staged = files.clone();
+                Ev::Staged {
+                    files,
+                    msg: String::new(),
+                }
+            }
+            Err(e) => Ev::Error(format!("scanning staging dir failed: {e}")),
+        },
+        Cmd::DownloadSelected(idxs) => {
+            let opds = opds_client!();
             if idxs.is_empty() {
-                return Ev::Warn("no books selected".to_string());
+                return (Ev::Warn("no books selected".to_string()), None);
             }
             let mut done: Vec<String> = Vec::new();
             let mut fails: Vec<String> = Vec::new();
@@ -1370,18 +1715,94 @@ async fn run(
                     fails.push(format!("no book at index {i}"));
                     continue;
                 };
-                let Some(name) = entry.download_name() else {
-                    fails.push(format!("{} has no filename", entry.title));
+                match opds.download(&entry, &cfg.staging_dir()).await {
+                    Ok(path) => done.push(format!("{}", path.display())),
+                    Err(e) => fails.push(format!("{}: {e}", entry.title)),
+                }
+            }
+            let files = match scan_staging(&cfg.staging_dir()) {
+                Ok(f) => f,
+                Err(e) => return (Ev::Error(format!("scanning staging dir failed: {e}")), None),
+            };
+            state.staged = files.clone();
+            let msg = match (done.len(), fails.len()) {
+                (n, 0) => format!("downloaded {n} books to staging: {}", done.join(", ")),
+                (0, _) => fails.join("; "),
+                (n, f) => format!("{n} downloaded, {f} failed: {}", fails.join("; ")),
+            };
+            if done.is_empty() {
+                return (Ev::Error(msg), None);
+            }
+            Ev::Staged { files, msg }
+        }
+        Cmd::ConvertStaged => match scan_staging(&cfg.staging_dir()) {
+            Ok(files) => {
+                state.staged = files.clone();
+                Ev::Staged {
+                    files,
+                    msg: "conversion is not implemented".to_string(),
+                }
+            }
+            Err(e) => Ev::Error(format!("scanning staging dir failed: {e}")),
+        },
+        Cmd::ClearStaging => {
+            let dir = cfg.staging_dir();
+            let mut removed = 0usize;
+            let mut fails: Vec<String> = Vec::new();
+            if dir.exists()
+                && let Ok(rd) = std::fs::read_dir(&dir)
+            {
+                for entry in rd.flatten() {
+                    if let Ok(t) = entry.file_type()
+                        && t.is_file()
+                    {
+                        match std::fs::remove_file(entry.path()) {
+                            Ok(()) => removed += 1,
+                            Err(e) => {
+                                fails.push(format!("{}: {e}", entry.file_name().to_string_lossy()))
+                            }
+                        }
+                    }
+                }
+            }
+            let files = match scan_staging(&dir) {
+                Ok(f) => f,
+                Err(e) => return (Ev::Error(format!("scanning staging dir failed: {e}")), None),
+            };
+            state.staged = files.clone();
+            let msg = if fails.is_empty() {
+                format!("cleared {removed} staged books")
+            } else {
+                format!(
+                    "{removed} deleted, {} failed: {}",
+                    fails.len(),
+                    fails.join("; ")
+                )
+            };
+            Ev::Staged { files, msg }
+        }
+        Cmd::UploadStaged(idxs, dest) => {
+            let Some(client) = state.client.as_ref() else {
+                return (Ev::Warn("no device resolved".to_string()), None);
+            };
+            if idxs.is_empty() {
+                return (Ev::Warn("no staged books selected".to_string()), None);
+            }
+            let mut done: Vec<String> = Vec::new();
+            let mut fails: Vec<String> = Vec::new();
+            for i in idxs {
+                let Some(f) = state.staged.get(i).cloned() else {
+                    fails.push(format!("no staged file at index {i}"));
                     continue;
                 };
-                let local = cfg.staging_dir().join(&name);
+                let local = cfg.staging_dir().join(&f.name);
                 if !local.is_file() {
-                    fails.push(format!("{name} is not downloaded yet"));
+                    fails.push(format!("{} is not staged", f.name));
                     continue;
                 }
                 match client.upload(&local, &dest, true).await {
-                    Ok(msg) => done.push(format!("{name} ({msg})")),
-                    Err(e) => fails.push(format!("upload of {name} failed: {e}")),
+                    Ok(msg) => done.push(format!("{} ({msg})", f.name)),
+                    Err(e) => fails.push(format!("upload of {} failed: {e}", f.name)),
                 }
             }
             let msg = match (done.len(), fails.len()) {
@@ -1390,7 +1811,7 @@ async fn run(
                 (n, f) => format!("{n} uploaded, {f} failed: {}", fails.join("; ")),
             };
             if done.is_empty() {
-                return Ev::Error(msg);
+                return (Ev::Error(msg), None);
             }
             // Refetch the destination so an expanded folder repaints with the uploads.
             match client.list(&dest).await {
@@ -1423,7 +1844,7 @@ async fn run(
         }
         Cmd::DeviceList(path) => {
             let Some(client) = state.client.as_ref() else {
-                return Ev::Warn("no device resolved".to_string());
+                return (Ev::Warn("no device resolved".to_string()), None);
             };
             match client.list(&path).await {
                 Ok(files) => {
@@ -1435,7 +1856,7 @@ async fn run(
         }
         Cmd::DeviceDownload(path) => {
             let Some(client) = state.client.as_ref() else {
-                return Ev::Warn("no device resolved".to_string());
+                return (Ev::Warn("no device resolved".to_string()), None);
             };
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
             match client.download(&path, &cfg.staging_dir()).await {
@@ -1445,7 +1866,7 @@ async fn run(
         }
         Cmd::DeviceDelete(path) => {
             let Some(client) = state.client.as_ref() else {
-                return Ev::Warn("no device resolved".to_string());
+                return (Ev::Warn("no device resolved".to_string()), None);
             };
             match client.delete(std::slice::from_ref(&path)).await {
                 Ok(()) => {
@@ -1467,7 +1888,7 @@ async fn run(
         }
         Cmd::DeviceMkdir(parent, name) => {
             let Some(client) = state.client.as_ref() else {
-                return Ev::Warn("no device resolved".to_string());
+                return (Ev::Warn("no device resolved".to_string()), None);
             };
             match client.mkdir(&parent, &name).await {
                 Ok(()) => {
@@ -1489,10 +1910,16 @@ async fn run(
         Cmd::ApplyConfig(new_cfg) => {
             *cfg = new_cfg;
             match OpdsClient::new(&cfg.opds) {
-                Ok(c) => *opds = c,
-                Err(e) => return Ev::Error(format!("settings: {e}")),
+                Ok(c) => *opds = Some(c),
+                Err(e) => {
+                    // The old client goes, so the next OPDS command reports the bad
+                    // config; the device and staging paths keep working.
+                    *opds = None;
+                    return (Ev::Error(format!("settings: {e}")), None);
+                }
             }
             Ev::Info("settings applied".to_string())
         }
-    }
+    };
+    (ev, freshest(opds.as_ref(), state.client.as_ref(), started))
 }
