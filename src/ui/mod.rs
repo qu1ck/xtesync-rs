@@ -1,0 +1,30 @@
+//! The app's reusable widgets: the ones every pane shares, and the thin shells over
+//! the `armas` components the panes drive.
+
+pub mod buttons;
+pub mod modal;
+pub mod nav_menu;
+
+pub use buttons::{small_button, small_secondary};
+pub use modal::{ModalAction, ModalOutcome, ModalSpec, modal};
+pub use nav_menu::nav_menu;
+
+/// The height of a row of armas small buttons (32px) plus its spacing, reserved at the
+/// bottom of a pane so the list above fills to it.
+pub const ACTION_ROW_H: f32 = 34.0;
+
+/// A vertical scroll list filling the pane down to `reserve` px of bottom action row.
+pub fn fill_list<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    reserve: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let h = (ui.available_height() - reserve).max(24.0);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(h)
+        .auto_shrink([false, false])
+        .show(ui, add)
+        .inner
+}

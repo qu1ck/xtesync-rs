@@ -1,0 +1,552 @@
+//! egui app: three panes — the book list on the left, with the root navigation
+//! dropdown and the books search box at its top, the staging panel, then the
+//! Crosspoint device pane on the right.
+//!
+//! All network work runs on a tokio worker task; the UI talks to it over an
+//! mpsc channel and drains events every frame.
+//!
+//! The panes live in `books`, `staging`, `device` and `dialogs`; the page-link helpers
+//! in `paging`, the device path helpers in `paths`, the network worker in `worker`, and
+//! the messages they trade in `messages`.
+
+use armas::prelude::*;
+use egui::{Context, SidePanel};
+use std::collections::HashMap;
+use tokio::sync::mpsc;
+
+use crate::config::Config;
+use crate::covers::CoverCache;
+use crate::device::{DeviceStatus, FileEntry};
+use crate::opds::{Entry, Nav, Shelf};
+use crate::tree::TreeView;
+
+pub mod books;
+mod device;
+mod dialogs;
+pub mod messages;
+pub mod paging;
+pub mod paths;
+pub mod staging;
+pub mod worker;
+
+use crate::app::messages::status_words;
+pub use crate::app::messages::{Cmd, Crumb, Ev, StagedFile};
+pub use crate::app::paging::{page_in_url, page_link};
+pub use crate::app::worker::{WorkerState, worker};
+
+/// The side panels' ids, default widths, and the drag limits of their separators.
+/// The widths live in the config file (`gui.staging_width`, `gui.device_width`)
+/// and are written when the app exits.
+pub const DEFAULT_DEVICE_WIDTH: f32 = 300.0;
+pub const DEFAULT_STAGING_WIDTH: f32 = 265.0;
+pub const MIN_DEVICE_WIDTH: f32 = 200.0;
+pub const MAX_DEVICE_WIDTH: f32 = 700.0;
+pub const MIN_STAGING_WIDTH: f32 = 265.0;
+pub const MAX_STAGING_WIDTH: f32 = 600.0;
+pub struct App {
+    /// Commands to the worker, on an unbounded channel. A feed burst is one
+    /// `FetchCover` per advertised cover — a 50-book page sends 51 commands in one
+    /// frame — and a bounded queue drops the tail of that burst silently, so the last
+    /// rows of the page never get their covers.
+    tx: mpsc::UnboundedSender<Cmd>,
+    rx: mpsc::Receiver<Ev>,
+    /// Applied config; the worker gets a clone via `Cmd::ApplyConfig`.
+    pub cfg: Config,
+    /// Live panel widths: what the separators are at now, read back from egui's
+    /// panel state every frame, and written to the config file when the app exits.
+    pub device_width: f32,
+    /// Live staging panel width, seeded from `gui.staging_width`.
+    pub staging_width: f32,
+    /// The config as last written to the config file: the file loaded at startup,
+    /// then the config after every exit write. `save_on_exit` writes the file only
+    /// when the live config differs from it.
+    saved_config: Config,
+    /// The config's widths are seeded into egui's panel state on the first frame.
+    panels_seeded: bool,
+    /// Draft copy edited inside the Settings modal.
+    pub settings_draft: Config,
+    pub settings_open: bool,
+    /// Frame counter, bumped in `render`; the opening frame is recorded on
+    /// `settings_opened_frame` so the backdrop/Escape check ignores it.
+    pub frame: usize,
+    /// Frame in which the modal was opened; the backdrop/Escape check skips the opening
+    /// frame so the click that opened the modal does not close it.
+    pub settings_opened_frame: usize,
+    /// New-folder prompt: the parent folder on the device, the typed name, and the
+    /// opening frame, so the backdrop/Escape check ignores the click that opened it.
+    pub new_folder_open: bool,
+    pub new_folder_name: String,
+    pub new_folder_parent: String,
+    pub new_folder_opened_frame: usize,
+    pub nav: Vec<Nav>,
+    pub shelves: Vec<Shelf>,
+    pub feed_title: String,
+    pub books: Vec<Entry>,
+    /// Indexes of books ticked for upload (ascending order of clicks).
+    pub selected_books: Vec<usize>,
+    /// Staged files, sorted by name, as the worker last scanned them.
+    pub staged: Vec<StagedFile>,
+    /// Indexes into `staged` ticked for upload.
+    pub selected_staged: Vec<usize>,
+    /// Breadcrumb trail: the root is implicit; each entry is one opened feed.
+    pub crumbs: Vec<Crumb>,
+    /// 1-based page of the current feed, tracked from the next/prev clicks.
+    pub page: usize,
+    pub next_page: Option<String>,
+    pub prev_page: Option<String>,
+    /// The first `next` link the server returned for this feed, with the page it points
+    /// at; page links are generated from it, so jumping to page 782 needs no hopping.
+    pub first_next: Option<(String, usize)>,
+    pub total: Option<usize>,
+    pub per_page: Option<usize>,
+    pub query: String,
+    pub device_status: Option<DeviceStatus>,
+    /// Upload destination: the folder last clicked in the tree, seeded from
+    /// `device.upload_dir`.
+    pub device_path: String,
+    /// Every folder listing fetched so far (device path -> children), so the tree can
+    /// show nested levels without re-listing.
+    pub device_tree: HashMap<String, Vec<FileEntry>>,
+    /// The device file selected for download/delete, by full device path.
+    pub selected_file: Option<String>,
+    /// The tree widget; its expand and selection state persists across frames.
+    pub tree: TreeView,
+    pub status_line: String,
+    /// The last HTTP request the worker reported: verb, URL, response code. `last_url`
+    /// empty means no request has been reported since startup.
+    pub last_url: String,
+    pub last_method: String,
+    pub last_status: u16,
+    pub busy: bool,
+    /// Decoded cover thumbnails, LRU-evicted once the total pixel bytes exceed
+    /// `covers::CACHE_LIMIT` (200 MB).
+    pub covers: CoverCache,
+    /// Settings modal text for the cover thumbnail height; parsed and clamped on Save.
+    pub cover_size_text: String,
+    /// The book row the pointer is over; the frame's response from the previous
+    /// frame, so the row fills one frame after the pointer enters it.
+    pub hovered_book: Option<usize>,
+    /// Commands sent and not yet answered by a worker event; keeps the frame loop
+    /// repainting while a command is in flight, so events are never left undrained.
+    pub pending: usize,
+    /// Window-close time for `--quit-after`; eframe's shutdown path then runs
+    /// `on_exit`, the same as a window manager close.
+    pub quit_after: Option<std::time::Instant>,
+    toasts: ToastManager,
+}
+impl App {
+    pub fn new(tx: mpsc::UnboundedSender<Cmd>, rx: mpsc::Receiver<Ev>, cfg: Config) -> Self {
+        let upload_dir = cfg.device.upload_dir.clone();
+        let mut app = Self {
+            tx,
+            rx,
+            cfg: cfg.clone(),
+            device_width: cfg
+                .gui
+                .device_width
+                .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH),
+            staging_width: cfg
+                .gui
+                .staging_width
+                .clamp(MIN_STAGING_WIDTH, MAX_STAGING_WIDTH),
+            saved_config: cfg.clone(),
+            panels_seeded: false,
+            cover_size_text: cfg.cover_size().to_string(),
+            settings_draft: cfg,
+            settings_open: false,
+            settings_opened_frame: 0,
+            new_folder_open: false,
+            new_folder_name: String::new(),
+            new_folder_parent: String::new(),
+            new_folder_opened_frame: 0,
+            frame: 0,
+            nav: Vec::new(),
+            shelves: Vec::new(),
+            feed_title: String::from("OPDS"),
+            selected_books: Vec::new(),
+            staged: Vec::new(),
+            selected_staged: Vec::new(),
+            crumbs: Vec::new(),
+            page: 1,
+            next_page: None,
+            prev_page: None,
+            first_next: None,
+            total: None,
+            per_page: None,
+            books: Vec::new(),
+            query: String::new(),
+            device_status: None,
+            device_path: upload_dir,
+            device_tree: HashMap::new(),
+            selected_file: None,
+            tree: TreeView::new().expand("/"),
+            status_line: String::from("idle"),
+            last_url: String::new(),
+            last_method: String::new(),
+            last_status: 0,
+            busy: false,
+            pending: 0,
+            quit_after: None,
+            toasts: ToastManager::new(),
+            covers: CoverCache::default(),
+            hovered_book: None,
+        };
+        // Startup: load the OPDS root, probe the device, and list the staging dir.
+        app.send(Cmd::LoadRoot);
+        app.send(Cmd::RefreshDevice);
+        app.send(Cmd::RescanStaging);
+        app
+    }
+
+    /// Sends a command to the worker; the UI never blocks.
+    pub fn send(&mut self, cmd: Cmd) {
+        // `CoversWanted` is a fire-and-forget announcement; the worker answers it with no
+        // event, so it must not count as a pending command.
+        if matches!(cmd, Cmd::CoversWanted(_)) {
+            let _ = self.tx.send(cmd);
+            return;
+        }
+        self.busy = true;
+        self.status_line = status_words(&cmd);
+        if self.tx.send(cmd).is_ok() {
+            self.pending += 1;
+        }
+    }
+
+    /// A top-level action (nav link, shelf, search) starts a fresh trail: the incoming
+    /// feed becomes the tip, so the trail never keeps feeds from an unrelated branch.
+    pub fn restart_trail(&mut self) {
+        self.crumbs.clear();
+        self.page = 1;
+        self.next_page = None;
+        self.prev_page = None;
+        self.first_next = None;
+    }
+
+    /// The app's only config-file write: eframe's `save` hook calls it when the app
+    /// exits. The widths the separators ended at are folded into the config, and the
+    /// file is rewritten only when the live config differs from the last write (a
+    /// settings change, a panel width change, a width that was out of the drag limits).
+    /// Nothing is written while the app runs: not at startup, not on Settings Save,
+    /// not at drag release.
+    pub fn save_on_exit(&mut self) {
+        self.cfg.gui.device_width = self.device_width;
+        self.cfg.gui.staging_width = self.staging_width;
+        if self.cfg == self.saved_config {
+            return;
+        }
+        self.saved_config = self.cfg.clone();
+        match self.cfg.save() {
+            Ok(()) => {}
+            Err(e) => {
+                let path = Config::file_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                tracing::warn!("saving config to {path}: {e}");
+            }
+        }
+    }
+
+    /// Pulls every queued event into the app state; returns the number drained so
+    /// the frame loop repaints while events are arriving. Pure state update, so
+    /// tests can drive it without a window.
+    pub fn drain_events(&mut self) -> usize {
+        let mut drained = 0;
+        while let Ok(ev) = self.rx.try_recv() {
+            self.apply_event(ev);
+            self.pending = self.pending.saturating_sub(1);
+            drained += 1;
+        }
+        drained
+    }
+
+    pub fn apply_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::Root { nav, shelves } => {
+                self.nav = nav;
+                self.shelves = shelves;
+                self.crumbs.clear();
+                self.page = 1;
+                self.next_page = None;
+                self.prev_page = None;
+                self.status_line = format!(
+                    "root: {} links, {} shelves",
+                    self.nav.len(),
+                    self.shelves.len()
+                );
+                self.busy = false;
+            }
+            Ev::Feed {
+                title,
+                url,
+                books,
+                next,
+                prev,
+                total,
+                per_page,
+            } => {
+                self.feed_title = title;
+                self.books = books;
+                self.selected_books.clear();
+                self.next_page = next;
+                self.prev_page = prev;
+                // The active page follows the feed's own URL: a breadcrumb back to page N
+                // of a feed restores page N, not the page-1 reset the click applied.
+                self.page = page_in_url(&url).unwrap_or(1);
+                // The first next link pins the page-link template: its page parameter
+                // says which page the link points at, so any page is reachable from it.
+                if self.first_next.is_none() {
+                    self.first_next = self.next_page.clone().map(|u| (u, self.page + 1));
+                }
+                self.total = total;
+                self.per_page = per_page;
+                // Paging inside the same feed updates the tip crumb's URL; a new feed pushes.
+                match self.crumbs.last_mut() {
+                    Some(c) if c.title == self.feed_title => {
+                        c.url = url;
+                    }
+                    _ => {
+                        self.crumbs.push(Crumb {
+                            title: self.feed_title.clone(),
+                            url,
+                        });
+                    }
+                }
+                self.status_line = format!("{} books", self.books.len());
+                self.busy = false;
+                // Announce what the visible feed needs, so the worker cancels jobs for
+                // covers of the feed we just left, then queue the missing ones.
+                let all: Vec<String> = self.books.iter().filter_map(|e| e.cover_url()).collect();
+                self.send(Cmd::CoversWanted(all.clone()));
+                // Fetch every cover the feed advertises that is not cached and has not
+                // failed before; the rows paint them as they arrive.
+                for url in all {
+                    if !self.covers.contains(&url) && !self.covers.is_failed(&url) {
+                        self.send(Cmd::FetchCover { url });
+                    }
+                }
+            }
+            Ev::Cover { url, image } => {
+                self.covers.insert(&url, image);
+            }
+            Ev::NoCover { url } => {
+                self.covers.mark_failed(&url);
+            }
+            Ev::Http {
+                url,
+                method,
+                status,
+            } => {
+                self.last_url = url;
+                self.last_method = method;
+                self.last_status = status;
+            }
+            Ev::DeviceStatus(status) => {
+                self.status_line = format!(
+                    "device {} fw {} heap {} uptime {}",
+                    status.device, status.version, status.free_heap, status.uptime
+                );
+                self.device_status = Some(status);
+                self.busy = false;
+                // A successful status probe is the cue to list the tree root.
+                self.send(Cmd::DeviceList("/".to_string()));
+            }
+            Ev::DeviceFiles { path, files } => {
+                let n = files.len();
+                self.device_tree.insert(path.clone(), files);
+                self.status_line = format!("{n} items in {path}");
+                self.busy = false;
+            }
+            Ev::Uploaded { dest, files, msg } => {
+                self.device_tree.insert(dest, files);
+                self.status_line = msg.clone();
+                self.toasts.toast(msg);
+                self.busy = false;
+            }
+            Ev::Staged { files, msg } => {
+                let n = files.len();
+                self.staged = files;
+                // Indexes are positional against a sorted scan: a scan that shrank the
+                // dir drops ticks that no longer point at a file.
+                self.selected_staged.retain(|i| *i < n);
+                if msg.is_empty() {
+                    self.status_line = format!("{n} staged");
+                } else {
+                    self.status_line = msg.clone();
+                    self.toasts.toast(msg);
+                }
+                self.busy = false;
+            }
+            Ev::Info(msg) => {
+                self.status_line = msg.clone();
+                self.toasts.toast(msg);
+                // A device download lands in the staging dir, so the scan refreshes.
+                if self.status_line.starts_with("downloaded ") {
+                    self.send(Cmd::RescanStaging);
+                }
+                self.busy = false;
+            }
+            Ev::Warn(msg) => {
+                self.status_line = msg.clone();
+                self.toasts.toast(msg);
+            }
+            Ev::Error(msg) => {
+                self.status_line = msg.clone();
+                self.toasts.error(msg);
+                self.busy = false;
+            }
+        }
+    }
+
+    pub fn render(&mut self, ctx: &Context) {
+        self.frame += 1;
+        // `set_armas_theme` only styles arms widgets; panel backgrounds come from egui
+        // `Visuals`, so both are switched together.
+        if self.cfg.dark_theme() {
+            ctx.set_armas_theme(Theme::dark());
+            ctx.set_visuals(egui::Visuals::dark());
+        } else {
+            ctx.set_armas_theme(Theme::light());
+            ctx.set_visuals(egui::Visuals::light());
+        }
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("xtesync");
+                ui.add_space(16.0);
+                if Button::new("Settings")
+                    .size(ButtonSize::Small)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.settings_draft = self.cfg.clone();
+                    self.cover_size_text = self.cfg.cover_size().to_string();
+                    self.settings_open = true;
+                    self.settings_opened_frame = self.frame;
+                }
+            });
+        });
+        // The status bar is one row: the pane's status text with the last request on the
+        // left, the device on the right. Declared before the side panels so it spans the
+        // whole window width.
+        let right = match &self.device_status {
+            Some(s) => format!("{} {} fw {}", s.device, s.ip, s.version),
+            None => "no device".to_string(),
+        };
+        let left = if self.last_url.is_empty() {
+            self.status_line.clone()
+        } else {
+            format!(
+                "{}  {} {} -> {}",
+                self.status_line, self.last_method, self.last_url, self.last_status
+            )
+        };
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(left);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(right);
+                });
+            });
+        });
+        // The config supplies the starting widths. egui persists each panel's state
+        // by id, so seeding here replaces whatever eframe's storage file kept, and
+        // the config stays the single source of the layout.
+        if !self.panels_seeded {
+            self.panels_seeded = true;
+            let height = ctx.input(|i| i.content_rect().height()).max(1.0);
+            let seeds = [
+                (egui::Id::from("device"), self.device_width),
+                (egui::Id::from("staging"), self.staging_width),
+            ];
+            for (id, width) in seeds {
+                let rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
+                ctx.data_mut(|d| {
+                    d.insert_persisted(id, egui::containers::panel::PanelState { rect });
+                });
+            }
+        }
+
+        SidePanel::right("device")
+            .resizable(true)
+            .min_width(MIN_DEVICE_WIDTH)
+            .max_width(MAX_DEVICE_WIDTH)
+            .default_width(self.device_width)
+            .show(ctx, |ui| self.render_device(ui));
+        // `device` is shown first, so it stays the outermost right panel and staging
+        // lands between the central book list and the device panel.
+        SidePanel::right("staging")
+            .resizable(true)
+            .min_width(MIN_STAGING_WIDTH)
+            .max_width(MAX_STAGING_WIDTH)
+            .default_width(self.staging_width)
+            .show(ctx, |ui| self.render_staging(ui));
+
+        // The widths the separators are at now, read back from egui's panel state,
+        // are what the config gets on exit.
+        for (id, width, min, max) in [
+            (
+                egui::Id::from("device"),
+                &mut self.device_width,
+                MIN_DEVICE_WIDTH,
+                MAX_DEVICE_WIDTH,
+            ),
+            (
+                egui::Id::from("staging"),
+                &mut self.staging_width,
+                MIN_STAGING_WIDTH,
+                MAX_STAGING_WIDTH,
+            ),
+        ] {
+            let panel =
+                ctx.data_mut(|d| d.get_persisted::<egui::containers::panel::PanelState>(id));
+            if let Some(panel) = panel {
+                *width = panel.rect.width().clamp(min, max);
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.render_books(ui);
+        });
+        self.render_settings(ctx);
+        self.render_new_folder(ctx);
+        self.toasts.show(ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.drain_events() > 0 {
+            ctx.request_repaint();
+        }
+        if let Some(at) = self.quit_after {
+            let now = std::time::Instant::now();
+            if now >= at {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // eframe only runs `update` when a repaint is scheduled; ask for one
+                // before the deadline so the close is sent.
+                ctx.request_repaint_after((at - now).min(std::time::Duration::from_millis(200)));
+            }
+        }
+        if self.pending > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.render(ctx);
+    }
+
+    /// `save` is called only when eframe's `persistence` feature is on, which we do
+    /// not enable, so the exit hook is `on_exit`. Keeping `save` wired is harmless:
+    /// `save_on_exit` writes the config file only when it changed.
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.save_on_exit();
+    }
+
+    /// eframe calls this once on shutdown, after `save`, unconditionally: the widths
+    /// the separators ended at are folded into the config, and the file is written
+    /// only if the config changed. Closing the window (the window manager's close,
+    /// the Quit button) runs this through `save_and_destroy`.
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.save_on_exit();
+    }
+}

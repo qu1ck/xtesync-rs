@@ -1,0 +1,881 @@
+//! The books pane: the three-pane layout, the status bar, the root dropdown,
+//! search, HTML summaries, and the book row geometry.
+
+use crate::common::*;
+
+#[test]
+fn three_panes_show_root_menu_books_and_device() {
+    let mut app = app();
+    app.apply_event(Ev::Root {
+        nav: vec![Nav {
+            title: "All books".to_string(),
+            href: "http://opds.local/api/v1/opds/books".to_string(),
+        }],
+        shelves: vec![Shelf {
+            title: "Sci-Fi".to_string(),
+            href: "http://opds.local/shelf/1".to_string(),
+        }],
+    });
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![
+            book("Dune", "Frank Herbert"),
+            book("Neuromancer", "William Gibson"),
+            book("Foundation", "Isaac Asimov"),
+        ],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    app.apply_event(Ev::DeviceStatus(status()));
+    app.apply_event(Ev::DeviceFiles {
+        path: "/".to_string(),
+        files: vec![FileEntry {
+            name: "Books".to_string(),
+            size: 0,
+            is_directory: true,
+            is_epub: false,
+        }],
+    });
+    app.apply_event(Ev::DeviceFiles {
+        path: "/Books".to_string(),
+        files: vec![FileEntry {
+            name: "Dune.epub".to_string(),
+            size: 1000,
+            is_directory: false,
+            is_epub: true,
+        }],
+    });
+    // The folder is open, so the cached child listing renders under it.
+    app.tree = app.tree.clone().expand("/Books");
+
+    app.apply_event(Ev::Staged {
+        files: vec![StagedFile {
+            name: "Dune.epub".to_string(),
+            size: 100_000,
+        }],
+        msg: String::new(),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    // The nav and shelf labels live only in the root menu, so open it before asserting.
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Root").expect("root trigger painted"),
+    );
+    let text = painted_text(&render(&ctx, &mut app, 2));
+    assert!(
+        text.contains("All books"),
+        "navigation label missing:\n{text}"
+    );
+    assert!(text.contains("Sci-Fi"), "shelf label missing:\n{text}");
+    assert!(text.contains("Frank Herbert"), "book row missing:\n{text}");
+    assert!(
+        text.contains("William Gibson"),
+        "second book row missing:\n{text}"
+    );
+    assert!(text.contains("X4"), "device model missing:\n{text}");
+    assert!(text.contains("Books"), "device folder missing:\n{text}");
+    assert!(text.contains("Dune.epub"), "device file missing:\n{text}");
+    assert!(text.contains("Search books"), "search box missing:\n{text}");
+    for needle in [
+        ">>",
+        "Convert",
+        "Clear",
+        "Select all",
+        "Select none",
+        "Download",
+        "Delete",
+    ] {
+        assert!(
+            text.contains(needle),
+            "staging/device action {needle} missing:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("Dune.epub (97 KiB)"),
+        "staged file row missing:\n{text}"
+    );
+}
+
+#[test]
+fn status_bar_shows_the_last_request_and_the_device() {
+    let mut app = app();
+    // Order is what the worker sends: the request, then the events it answers.
+    app.apply_event(Ev::Http {
+        url: "http://opds.local/books?page=2".to_string(),
+        method: "GET".to_string(),
+        status: 200,
+    });
+    app.apply_event(Ev::DeviceStatus(status()));
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![
+            book("Dune", "Frank Herbert"),
+            book("Neuromancer", "William Gibson"),
+        ],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    assert!(
+        text.contains("2 books  GET http://opds.local/books?page=2 -> 200"),
+        "left half of the bar:\n{text}"
+    );
+    let (pos, _) = text_pos(&out, "X4 127.0.0.1 fw 2.0.0").expect("device text painted");
+    assert!(pos.x > 575.0, "device text is not right-aligned: {pos}");
+    assert!(
+        pos.y > 1040.0,
+        "device text is not in the bottom bar: {pos}"
+    );
+    assert!(
+        !text.contains("heap 123456 free, mode STA"),
+        "the device pane still shows its status text:\n{text}"
+    );
+    assert!(
+        !text.contains("-50 dBm"),
+        "the device pane still shows rssi:\n{text}"
+    );
+    assert!(
+        !text.contains("no device"),
+        "the device pane still shows the disconnected label:\n{text}"
+    );
+}
+
+#[test]
+fn the_bar_shows_no_request_before_the_first_one() {
+    let mut app = app();
+    let out = render(&egui::Context::default(), &mut app, 2);
+    let text = painted_text(&out);
+    // `App::new` sends the three startup commands, so the last one's words are showing.
+    assert!(
+        text.contains("scanning staging dir"),
+        "the bar shows the sent command in words:\n{text}"
+    );
+    assert!(
+        text.contains("no device"),
+        "the bar's disconnected text:\n{text}"
+    );
+    assert!(
+        !text.contains("->"),
+        "a request is shown before any has been made:\n{text}"
+    );
+}
+
+#[test]
+fn the_root_dropdown_lists_the_servers_top_containers() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.apply_event(Ev::Root {
+        nav: vec![Nav {
+            title: "All books".to_string(),
+            href: "http://opds.local/books".to_string(),
+        }],
+        shelves: vec![Shelf {
+            title: "Sci-Fi".to_string(),
+            href: "http://opds.local/shelf/1".to_string(),
+        }],
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    let root = text_center(&out, "Root").expect("root trigger painted");
+    assert!(
+        !text.contains("All books") && !text.contains("Sci-Fi"),
+        "the closed menu must not paint its items:\n{text}"
+    );
+    for needle in ["Server", "Navigation", "Shelves"] {
+        assert!(
+            !text.contains(needle),
+            "the deleted nav panel's label {needle} is still painted:\n{text}"
+        );
+    }
+    // Open the menu: the server's top-level containers are listed.
+    click(&ctx, &mut app, root);
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    assert!(
+        text.contains("All books"),
+        "nav link missing from the menu:\n{text}"
+    );
+    assert!(
+        text.contains("Sci-Fi"),
+        "shelf missing from the menu:\n{text}"
+    );
+    // Picking a row opens that feed and restarts the trail.
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "All books").expect("menu row painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/books");
+            assert_eq!(title, "All books");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    assert!(app.crumbs.is_empty(), "the selection restarts the trail");
+    app.apply_event(Ev::Feed {
+        title: "All books".to_string(),
+        url: "http://opds.local/books".to_string(),
+        books: vec![book("Neuromancer", "William Gibson")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(app.crumbs.len(), 1, "the feed pushes exactly one crumb");
+    assert_eq!(app.crumbs[0].title, "All books");
+}
+
+#[test]
+fn searching_from_the_books_panel_sends_the_query() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    assert_eq!(app.crumbs.len(), 1, "the trail holds a crumb to reset");
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    // The books panel is now the leftmost pane (x 0..585 on the test screen), so the
+    // empty box's placeholder proves the search field sits in it.
+    let (pos, _) = text_pos(&out, "Search books").expect("placeholder painted");
+    assert!(
+        pos.x < 585.0,
+        "the search box is not in the books panel: {pos}"
+    );
+    app.query = "dune".to_string();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Go").expect("Go button painted"),
+    );
+    assert_eq!(recv_cmd(&mut rx), Cmd::Search("dune".to_string()));
+    assert!(app.crumbs.is_empty(), "the search restarts the trail");
+}
+
+#[test]
+fn html_summaries_render_as_text_without_tags() {
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book_html(
+            "Dune",
+            "Frank Herbert",
+            "<p>A <b>desert</b> planet with <em>dunes</em>.</p>",
+        )],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let text = rendered_text(&mut app);
+    assert!(
+        text.contains("desert") && text.contains("dunes"),
+        "summary words missing from the row:\n{text}"
+    );
+    assert!(
+        !text.contains("<b>") && !text.contains("<p>") && !text.contains("</em>"),
+        "markup must be rendered as formatting, not painted as tags:\n{text}"
+    );
+    assert!(text.contains("Frank Herbert"), "row label missing:\n{text}");
+}
+
+#[test]
+fn long_summary_wraps_within_the_center_panel() {
+    let long = "&lt;p&gt;After Suzy&apos;s sexy shenanigans at the student house party, we both knew it would only be a matter of time before she repeated the experience.&lt;/p&gt;&lt;p&gt;What I wasn&apos;t expecting was for it to happen with my ex-army buddies.&lt;/p&gt;";
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Free use".to_string(),
+        url: "http://opds.local/catalog?magicShelfId=2".to_string(),
+        books: vec![book_html("Party", "Anon", long)],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let painted = text_rects(&mut app, 2);
+    // The book panel runs from x=0 to x=585 on a 1150px screen (staging 265, device
+    // 300), so wrapped text has to stay inside that band.
+    let words = ["shenanigans", "repeated", "expect"];
+    let summary: Vec<(egui::Rect, String, usize)> = painted
+        .into_iter()
+        .filter(|(_, t, _)| words.iter().any(|w| t.contains(w)))
+        .collect();
+    let lines: usize = summary.iter().map(|(_, _, r)| r).sum();
+    assert!(
+        lines >= 2,
+        "a long summary must wrap onto several lines inside the panel: {summary:?}"
+    );
+    for (r, _, _) in &summary {
+        assert!(
+            r.max.x <= 585.0,
+            "wrapped row runs past the panel edge: x={}",
+            r.max.x
+        );
+    }
+    for w in words {
+        assert!(
+            summary.iter().any(|(_, t, _)| t.contains(w)),
+            "word {w} lost from the wrapped summary"
+        );
+    }
+}
+
+#[test]
+fn escaped_markup_paints_words_not_tags() {
+    // The Free-use shelf shape: every tag escaped inside <summary>.
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Free use".to_string(),
+        url: "http://opds.local/catalog?magicShelfId=2".to_string(),
+        books: vec![book_html(
+            "Party",
+            "Anon",
+            "&lt;p&gt;After Suzy&apos;s &lt;b&gt;party&lt;/b&gt;, &lt;p&gt;the &lt;em&gt;end&lt;/em&gt;.&lt;/p&gt;",
+        )],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let text = rendered_text(&mut app);
+    assert!(
+        text.contains("After Suzy's") && text.contains("party") && text.contains("end"),
+        "escaped summary must paint its words:\n{text}"
+    );
+    assert!(
+        !text.contains("<p>") && !text.contains("</b>") && !text.contains("&lt;"),
+        "no markup survives as painted text:\n{text}"
+    );
+}
+
+#[test]
+fn cover_row_places_box_centered_title_bigger_and_middle_span() {
+    use egui::epaint::Shape;
+
+    let mut app = app();
+    let mut entry = book_html(
+        "Dune",
+        "Frank Herbert",
+        "<p>A desert planet with <b>dunes</b> and <i>spice</i>.</p>",
+    );
+    entry.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/1.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    let url = entry.cover_url().expect("cover link");
+    let image = xtesync::covers::thumbnail(
+        &xtesync::mock::cover_bytes(250, 350, 1),
+        app.cfg.cover_size(),
+    )
+    .expect("cover");
+    let mut short = book_html(
+        "Neuromancer",
+        "William Gibson",
+        "<p>Case is a console cowboy.</p>",
+    );
+    short.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/2.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    let url2 = short.cover_url().expect("cover link");
+    app.covers.insert(
+        &url2,
+        xtesync::covers::thumbnail(
+            &xtesync::mock::cover_bytes(300, 420, 2),
+            app.cfg.cover_size(),
+        )
+        .expect("cover"),
+    );
+    app.covers.insert(&url, image);
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![entry, short],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+
+    let ctx = egui::Context::default();
+    let mut covers: Vec<egui::Rect> = Vec::new();
+    let mut boxes: Vec<egui::Rect> = Vec::new();
+    let mut rects: Vec<egui::Rect> = Vec::new();
+    let mut texts: Vec<(egui::Rect, String, f32)> = Vec::new();
+    for i in 0..2 {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        covers.clear();
+        boxes.clear();
+        rects.clear();
+        texts.clear();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Rect(r) => {
+                    rects.push(r.rect);
+                    if r.rect.size() == egui::Vec2::new(179.0, 250.0) {
+                        covers.push(r.rect);
+                    }
+                    // 14x14 tick boxes in the book panel (x band 0..585); the device
+                    // pane's tree paints its own 14x14 +/- boxes right of x=850, and the
+                    // staging panel between them paints none.
+                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) && r.rect.max.x <= 585.0 {
+                        boxes.push(r.rect);
+                    }
+                }
+                Shape::Text(t) => {
+                    texts.push((
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                        t.galley.text().to_string(),
+                        t.galley.job.sections[0].format.font_id.size,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(covers.len(), 2, "both rows paint the 179x250 cover");
+    assert_eq!(boxes.len(), 2, "both rows paint the tick box");
+    // The row frame spans the whole book pane; its right border is the target.
+    let row = rects
+        .iter()
+        .filter(|r| r.min.x >= 0.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the book row frame");
+    for cover in &covers {
+        // The cover sticks to the row's right border, whatever the text length.
+        assert!(
+            cover.max.x >= row.max.x - 12.0,
+            "the cover must hug the right border: cover ends at {:?}, row at {:?}",
+            cover.max.x,
+            row.max.x
+        );
+        // The middle section grows to fill the gap between the box and the cover.
+        let tick = boxes
+            .iter()
+            .find(|b| {
+                b.max.x <= cover.min.x && b.center().y > cover.min.y && b.center().y < cover.max.y
+            })
+            .expect("the box centered against this cover");
+        let span = cover.min.x - tick.max.x;
+        assert!(
+            span > row.width() - 179.0 - 44.0,
+            "the middle section takes all the space between the box and the cover, span {span}"
+        );
+        // Book rows lost their per-row download button; the staging panel has it.
+        assert!(
+            !texts
+                .iter()
+                .any(|(r, t, _)| t == "Download" && r.max.x <= 585.0),
+            "no book row paints a download button in the pane: {texts:?}"
+        );
+    }
+    // The title renders bigger than body text.
+    let title = texts
+        .iter()
+        .find(|(_, t, _)| t.starts_with("Dune - Frank Herbert"))
+        .expect("title row");
+    assert!(
+        title.2 > 14.0,
+        "the title font is enlarged, got {}",
+        title.2
+    );
+    // Every word of the description is laid out, not truncated.
+    let all: String = texts
+        .iter()
+        .map(|(_, t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(all.contains("spice"), "the last word is painted");
+    assert!(all.contains("dunes"), "the bold segment is painted");
+}
+
+#[test]
+fn rows_are_only_as_tall_as_their_content() {
+    use egui::epaint::Shape;
+
+    let mut app = app();
+    let mut book_row = book_html("Neuromancer", "William Gibson", "<p>Case is a cowboy.</p>");
+    book_row.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/short.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    let mut feed_row = author_entry("Andy Weir");
+    feed_row.links.push(Link {
+        rel: "http://opds-spec.org/image/thumbnail".to_string(),
+        href: "http://opds.local/covers/feed.jpg".to_string(),
+        mime: "image/jpeg".to_string(),
+        title: String::new(),
+    });
+    for (url, seed) in [("short", 1), ("feed", 3)] {
+        app.covers.insert(
+            &format!("http://opds.local/covers/{url}.jpg"),
+            xtesync::covers::thumbnail(
+                &xtesync::mock::cover_bytes(250, 350, seed),
+                app.cfg.cover_size(),
+            )
+            .expect("cover"),
+        );
+    }
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book_row, feed_row],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+
+    let ctx = egui::Context::default();
+    let mut rects: Vec<egui::Rect> = Vec::new();
+    let mut texts: Vec<(egui::Rect, String)> = Vec::new();
+    for i in 0..2 {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        rects.clear();
+        texts.clear();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Rect(r) => rects.push(r.rect),
+                Shape::Text(t) => texts.push((
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.text().to_string(),
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    // Covers scale to the configured 250px height, so both rows paint a 179x250 slot.
+    let mut covers: Vec<egui::Rect> = rects
+        .iter()
+        .filter(|r| r.size() == egui::Vec2::new(179.0, 250.0) && r.max.x <= 585.0)
+        .cloned()
+        .collect();
+    covers.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    assert_eq!(covers.len(), 2, "both rows paint the 179x250 cover");
+    let mut frames: Vec<egui::Rect> = rects
+        .iter()
+        .filter(|r| {
+            r.min.x >= 0.0
+                && r.max.x <= 585.0
+                && r.width() > 300.0
+                && r.height() > 100.0
+                && r.height() < 500.0
+        })
+        .cloned()
+        .collect();
+    frames.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    assert_eq!(frames.len(), 2, "both rows paint their frame");
+
+    // Row 1 is the book row: an acquisition link, so its right section is the cover.
+    let (book_cover, book_frame) = (covers[0], frames[0]);
+    assert!(
+        book_cover.min.y - book_frame.min.y >= 4.0 - 0.01,
+        "the cover starts at the row's inner top: frame y={}, cover y={}",
+        book_frame.min.y,
+        book_cover.min.y
+    );
+    assert!(
+        book_frame.max.y - book_cover.max.y <= 4.0 + 0.01,
+        "the row ends 4px below the cover, no strip: frame y={}, cover y={}",
+        book_frame.max.y,
+        book_cover.max.y
+    );
+    // The short text sits inside that row.
+    let summary = texts
+        .iter()
+        .find(|(_, t)| t.contains("cowboy"))
+        .expect("the summary is painted");
+    assert!(
+        summary.0.max.y <= book_frame.max.y - 4.0 + 0.01,
+        "the text stays inside the row: text y={}, frame y={}",
+        summary.0.max.y,
+        book_frame.max.y
+    );
+
+    // Row 2 is the feed row: cover, then the Open button, nothing below the button.
+    let (feed_cover, feed_frame) = (covers[1], frames[1]);
+    let button = rects
+        .iter()
+        .filter(|r| {
+            r.width() > 30.0
+                && r.width() < 70.0
+                && r.height() > 25.0
+                && r.height() < 40.0
+                && r.min.y > feed_cover.max.y
+        })
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Open button frame below the cover");
+    assert!(
+        feed_frame.max.y - button.max.y <= 4.0 + 0.01,
+        "the row ends 4px below the Open button, no strip: frame y={}, button y={}",
+        feed_frame.max.y,
+        button.max.y
+    );
+}
+
+#[test]
+fn container_row_shows_open_at_the_right_border() {
+    use egui::epaint::Shape;
+
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Authors".to_string(),
+        url: "http://opds.local/authors".to_string(),
+        books: vec![author_entry("Andy Weir")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+
+    let ctx = egui::Context::default();
+    let mut rects: Vec<egui::Rect> = Vec::new();
+    let mut texts: Vec<(egui::Rect, String)> = Vec::new();
+    for i in 0..2 {
+        let input = if i == 0 {
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1150.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        } else {
+            RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        rects.clear();
+        texts.clear();
+        for c in &out.shapes {
+            match &c.shape {
+                Shape::Rect(r) => rects.push(r.rect),
+                Shape::Text(t) => texts.push((
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.text().to_string(),
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    let row = rects
+        .iter()
+        .filter(|r| r.min.x >= 0.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the container row frame");
+    // A container row has no cover, so the Open button is the only thing in the right
+    // section, and it must sit at the row's right border.
+    let open = texts
+        .iter()
+        .find(|(_, t)| t == "Open")
+        .expect("Open button on the container row");
+    let frame = rects
+        .iter()
+        .find(|r| {
+            r.width() > 30.0
+                && r.width() < 70.0
+                && r.height() > 25.0
+                && r.height() < 40.0
+                && r.min.x > row.min.x + 200.0
+        })
+        .expect("the Open button frame in the right section");
+    assert!(
+        frame.max.x >= row.max.x - 8.0,
+        "the button frame hugs the row's right border, frame right {:?} vs row right {:?}",
+        frame.max.x,
+        row.max.x
+    );
+    assert!(
+        open.0.center().x > row.min.x + 200.0,
+        "the button is in the right section, not under the text"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|(r, t)| t == "Download" && r.max.x <= 585.0),
+        "no book row paints a download button: {texts:?}"
+    );
+    // The row stays short: no phantom cover slot.
+    assert!(
+        row.height() < 100.0,
+        "cover-less rows are text height, got {}",
+        row.height()
+    );
+}
+
+#[test]
+fn hovering_a_book_row_tints_its_background() {
+    use armas::theme::Theme;
+    use egui::epaint::Shape;
+
+    // The tint the pane computes: the background blended 8% toward white.
+    let bg = Theme::dark().colors.background;
+    let expected = armas::color::lerp_color(
+        egui::Color32::from_rgb(bg[0], bg[1], bg[2]),
+        egui::Color32::WHITE,
+        0.08,
+    );
+
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Fantasy".to_string(),
+        url: "http://opds.local/shelf/3".to_string(),
+        books: vec![
+            book("The Hobbit", "J. R. R. Tolkien"),
+            book("The Lord of the Rings", "J. R. R. Tolkien"),
+        ],
+        next: None,
+        prev: None,
+        per_page: None,
+        total: None,
+    });
+    let ctx = egui::Context::default();
+    let fills = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.rect.width() > 300.0
+                        && r.rect.height() > 40.0
+                        && r.rect.height() < 100.0
+                        && r.rect.min.x >= 0.0
+                        && r.rect.max.x <= 585.0 =>
+                {
+                    Some((r.rect, r.fill))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let out1 = render(&ctx, &mut app, 1);
+
+    let rows: Vec<egui::Rect> = fills(&out1).iter().map(|(r, _)| *r).collect();
+    assert_eq!(rows.len(), 2, "both book rows paint their frame");
+    let row0 = *rows.iter().min_by_key(|r| r.min.y as i32).unwrap();
+
+    let mut hover = RawInput::default();
+    hover.events.push(egui::Event::PointerMoved(row0.center()));
+    let _ = ctx.run(hover, |ctx| app.render(ctx));
+    // The row reports itself hovered in the frame after the pointer move, and the tint
+    // is painted from the frame after that, so two idle frames follow the move.
+    let _ = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+    let out3 = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+    let after = fills(&out3);
+    let tinted: Vec<(egui::Rect, egui::Color32)> = after
+        .iter()
+        .filter(|(_, f)| *f == expected)
+        .cloned()
+        .collect();
+    assert_eq!(
+        tinted.len(),
+        1,
+        "exactly one row paints the hover shade, fills: {after:?}"
+    );
+    assert!(
+        (tinted[0].0.min.y - row0.min.y).abs() < 1.0,
+        "the tint is on the hovered row, got {:?} vs hovered {:?} (rows: {rows:?})",
+        tinted[0].0,
+        row0
+    );
+    let clear = after
+        .iter()
+        .filter(|(r, f)| *f == egui::Color32::TRANSPARENT && (r.min.y - row0.min.y).abs() > 1.0)
+        .count();
+    assert_eq!(
+        clear, 1,
+        "the row under the pointer tints, the other stays clear"
+    );
+}
+
+#[test]
+fn a_full_page_of_books_requests_every_cover_url() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+
+    // A 50-book page, every row advertising a thumbnail, none of them cached.
+    let books: Vec<Entry> = (0..50)
+        .map(|i| book_with_cover(&format!("Book {i}"), "Author"))
+        .collect();
+    app.apply_event(Ev::Feed {
+        title: "All books".to_string(),
+        url: "http://opds.local/catalog?page=1&size=50".to_string(),
+        books,
+        next: None,
+        prev: None,
+        total: Some(50),
+        per_page: Some(50),
+    });
+
+    // The feed burst is one announcement plus one fetch per cover. A bounded command
+    // queue dropped the tail of the burst, and the dropped rows never got a cover:
+    // every advertised URL must reach the worker, in feed order.
+    let mut fetched: Vec<String> = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let Cmd::FetchCover { url } = cmd {
+            fetched.push(url);
+        }
+    }
+    let wanted: Vec<String> = app.books.iter().filter_map(|e| e.cover_url()).collect();
+    assert_eq!(wanted.len(), 50, "the feed advertises a cover per book");
+    assert_eq!(
+        fetched,
+        wanted,
+        "{} cover fetches of the page never reached the worker",
+        wanted.len() - fetched.len()
+    );
+}

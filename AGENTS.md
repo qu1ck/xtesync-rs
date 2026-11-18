@@ -35,16 +35,22 @@ echo $?   # 0 when the app closed itself; inspect /tmp/xt-run/config.toml
 pkill Xvfb
 ```
 
-`xvfb-run -a cargo run -- --smoke` works for the headless self-check (the `--smoke`
-path never opens a window), but `xvfb-run` alone does not fix the GLX segfault for
+`cargo run --bin xtesync -- --smoke` works for the headless self-check (the `--smoke`
+path never opens a window, so no display is needed, and `--bin` is required because the
+package has three binaries). `xvfb-run` itself exits 1 on this box for any command
+(`xvfb-run -a /bin/true` → 1), so run `--smoke` without it; `xvfb-run` alone does not
+fix the GLX segfault for
 a windowed run.
 
 ## UI verification without a window
 
-`tests/render.rs` drives the real `App::render` through `egui::Context::run` with
-`RawInput` events (pointer moves, button presses, key presses). Panel drags, modal
-clicks, and the exit hook (`eframe::App::on_exit`) are all exercised there, so most
-UI behaviour is verified by `cargo test` with no display.
+`tests/render/` (one integration target, `main.rs` + one module per area, shared
+harness in `tests/render/common.rs`) drives the real `App::render` through
+`egui::Context::run` with `RawInput` events (pointer moves, button presses, key
+presses). Panel drags, modal clicks, and the exit hook (`eframe::App::on_exit`) are all
+exercised there, so most UI behaviour is verified by `cargo test` with no display.
+Keep it a single target: the `CFG_ENV` mutex in `common.rs` serialises the tests that
+set `$XTESYNC_CONFIG`.
 
 ## Checks
 

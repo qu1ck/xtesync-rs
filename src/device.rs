@@ -1,6 +1,6 @@
 //! Crosspoint device HTTP client (file manipulation endpoints).
 
-use crate::http::LastLog;
+use crate::http::{LastLog, send_and_record};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -71,11 +71,6 @@ impl DeviceClient {
         &self.base
     }
 
-    /// Records one finished request into the shared log.
-    fn record(&self, method: &str, url: &str, status: u16) {
-        self.last.record(method, url, status);
-    }
-
     /// The last request this client made.
     pub fn last(&self) -> Option<crate::http::LastRequest> {
         self.last.last()
@@ -83,14 +78,8 @@ impl DeviceClient {
 
     pub async fn status(&self) -> Result<DeviceStatus> {
         let url = format!("{}/api/status", self.base);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
+        let resp = send_and_record(&self.last, self.http.get(&url), "GET", &url, "").await?;
         let status = resp.status();
-        self.record("GET", &url, status.as_u16());
         if !status.is_success() {
             bail!("GET {url} returned {status}");
         }
@@ -100,15 +89,15 @@ impl DeviceClient {
     /// Lists one directory; `path` is the device-side absolute path (e.g. `/Books`).
     pub async fn list(&self, path: &str) -> Result<Vec<FileEntry>> {
         let url = format!("{}/api/files", self.base);
-        let resp = self
-            .http
-            .get(&url)
-            .query(&[("path", path)])
-            .send()
-            .await
-            .with_context(|| format!("GET {url} path={path}"))?;
+        let resp = send_and_record(
+            &self.last,
+            self.http.get(&url).query(&[("path", path)]),
+            "GET",
+            &url,
+            &format!("path={path}"),
+        )
+        .await?;
         let status = resp.status();
-        self.record("GET", &url, status.as_u16());
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             bail!("GET {url} path={path} returned {status}: {body}");
@@ -124,15 +113,15 @@ impl DeviceClient {
             bail!("cannot download directory {path}");
         }
         let out = dest_dir.join(name);
-        let resp = self
-            .http
-            .get(&url)
-            .query(&[("path", path)])
-            .send()
-            .await
-            .with_context(|| format!("GET {url} path={path}"))?;
+        let resp = send_and_record(
+            &self.last,
+            self.http.get(&url).query(&[("path", path)]),
+            "GET",
+            &url,
+            &format!("path={path}"),
+        )
+        .await?;
         let status = resp.status();
-        self.record("GET", &url, status.as_u16());
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             bail!("GET {url} path={path} returned {status}: {body}");
@@ -161,16 +150,15 @@ impl DeviceClient {
         if overwrite {
             query.push(("overwrite", "1".to_string()));
         }
-        let resp = self
-            .http
-            .post(&url)
-            .query(&query)
-            .multipart(form)
-            .send()
-            .await
-            .with_context(|| format!("POST {url} path={dest_dir}"))?;
+        let resp = send_and_record(
+            &self.last,
+            self.http.post(&url).query(&query).multipart(form),
+            "POST",
+            &url,
+            &format!("path={dest_dir}"),
+        )
+        .await?;
         let status = resp.status();
-        self.record("POST", &url, status.as_u16());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("upload of {} failed ({status}): {body}", local.display());
@@ -185,15 +173,15 @@ impl DeviceClient {
         }
         let url = format!("{}/delete", self.base);
         let json = serde_json::to_string(&paths).context("encoding paths")?;
-        let resp = self
-            .http
-            .post(&url)
-            .form(&[("paths", &json)])
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+        let resp = send_and_record(
+            &self.last,
+            self.http.post(&url).form(&[("paths", &json)]),
+            "POST",
+            &url,
+            "",
+        )
+        .await?;
         let status = resp.status();
-        self.record("POST", &url, status.as_u16());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("delete of {paths:?} failed ({status}): {body}");
@@ -204,15 +192,17 @@ impl DeviceClient {
     /// `POST /mkdir`.
     pub async fn mkdir(&self, parent: &str, name: &str) -> Result<()> {
         let url = format!("{}/mkdir", self.base);
-        let resp = self
-            .http
-            .post(&url)
-            .form(&[("path", parent), ("name", name)])
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+        let resp = send_and_record(
+            &self.last,
+            self.http
+                .post(&url)
+                .form(&[("path", parent), ("name", name)]),
+            "POST",
+            &url,
+            "",
+        )
+        .await?;
         let status = resp.status();
-        self.record("POST", &url, status.as_u16());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("mkdir {name} in {parent} failed ({status}): {body}");

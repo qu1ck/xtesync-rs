@@ -1,5 +1,7 @@
-//! The last HTTP request a client made, shared so the worker can report it to the UI.
+//! HTTP plumbing shared by both clients: the last-request log the worker reports to
+//! the UI, and the send-and-record helper.
 
+use anyhow::Context as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -32,4 +34,26 @@ impl LastLog {
     pub fn last(&self) -> Option<LastRequest> {
         self.0.lock().expect("last request lock").clone()
     }
+}
+
+/// Sends a pre-built request and records verb, URL and response code in the log.
+/// A non-2xx status is returned, not turned into an error: each caller adds its own
+/// context (OPDS names the 401 credential case, the device client echoes the body).
+/// `detail` (e.g. `path=/Books`) is appended to the send-failure context so the
+/// message names the file or folder the request was about.
+pub async fn send_and_record(
+    log: &LastLog,
+    req: reqwest::RequestBuilder,
+    method: &str,
+    url: &str,
+    detail: &str,
+) -> anyhow::Result<reqwest::Response> {
+    let label = if detail.is_empty() {
+        format!("{method} {url}")
+    } else {
+        format!("{method} {url} {detail}")
+    };
+    let resp = req.send().await.with_context(|| label)?;
+    log.record(method, url, resp.status().as_u16());
+    Ok(resp)
 }

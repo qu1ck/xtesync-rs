@@ -1,0 +1,134 @@
+//! The commands and events the UI and the worker trade, and the words the status bar
+//! shows for each command.
+
+use crate::config::Config;
+use crate::device::{DeviceStatus, FileEntry};
+use crate::opds::{Entry, Nav, Shelf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    LoadRoot,
+    OpenFeed {
+        url: String,
+        title: String,
+    },
+    Search(String),
+    /// Download every ticked book (indexes into the worker's feed list) into staging.
+    DownloadSelected(Vec<usize>),
+    /// Fetch + thumbnail one cover image; answered by `Ev::Cover` or `Ev::NoCover`.
+    FetchCover {
+        url: String,
+    },
+    /// The cover URLs the visible feed needs now; in-flight jobs for any other URL are
+    /// cancelled, so navigating away drops stale downloads.
+    CoversWanted(Vec<String>),
+    RefreshDevice,
+    DeviceList(String),
+    /// Scan the staging dir; answered by `Ev::Staged`.
+    RescanStaging,
+    /// Convert every staged book. No-op for now: re-scans and reports.
+    ConvertStaged,
+    /// Delete every file in the staging dir.
+    ClearStaging,
+    /// Upload every ticked staged file to `dest` (the folder picked in the tree).
+    UploadStaged(Vec<usize>, String),
+    /// Download / delete one device file by its full device path.
+    DeviceDownload(String),
+    DeviceDelete(String),
+    /// Create a folder named `name` inside `parent` on the device.
+    DeviceMkdir(String, String),
+    /// Persist `cfg` to the config file and rebuild the OPDS client from it.
+    ApplyConfig(Config),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ev {
+    Root {
+        nav: Vec<Nav>,
+        shelves: Vec<Shelf>,
+    },
+    Feed {
+        title: String,
+        url: String,
+        books: Vec<Entry>,
+        next: Option<String>,
+        prev: Option<String>,
+        total: Option<usize>,
+        per_page: Option<usize>,
+    },
+    DeviceStatus(DeviceStatus),
+    DeviceFiles {
+        path: String,
+        files: Vec<FileEntry>,
+    },
+    /// An upload batch finished; the refetched destination listing travels with it, so
+    /// an expanded destination folder repaints with the new books.
+    Uploaded {
+        dest: String,
+        files: Vec<FileEntry>,
+        msg: String,
+    },
+    /// The staging dir as just scanned (sorted by name), plus the message to show.
+    Staged {
+        files: Vec<StagedFile>,
+        msg: String,
+    },
+    Info(String),
+    Warn(String),
+    Error(String),
+    /// A cover arrived, decoded and scaled to the configured `cover_size`.
+    Cover {
+        url: String,
+        image: std::sync::Arc<egui::ColorImage>,
+    },
+    /// The cover fetch failed (404, non-image); the url is never requested again.
+    NoCover {
+        url: String,
+    },
+    /// The last HTTP request the worker made: verb, URL, response code. Sent before the
+    /// command's own event, so the status bar updates in the same drain pass and the
+    /// command event stays the one that clears `pending`.
+    Http {
+        url: String,
+        method: String,
+        status: u16,
+    },
+}
+/// One breadcrumb: the feed title and the URL that shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crumb {
+    pub title: String,
+    pub url: String,
+}
+
+/// One file in the staging dir, as the scan last saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFile {
+    pub name: String,
+    pub size: u64,
+}
+
+/// What the status bar shows while a command is in flight: the action in words, not the
+/// `Debug` form of `Cmd` (`DeviceList("/")` reads badly in a status line).
+pub(crate) fn status_words(cmd: &Cmd) -> String {
+    match cmd {
+        Cmd::LoadRoot => "loading catalog root".to_string(),
+        Cmd::OpenFeed { title, .. } => format!("opening {title}"),
+        Cmd::Search(q) => format!("searching {q}"),
+        Cmd::DownloadSelected(idxs) => format!("downloading {} books", idxs.len()),
+        Cmd::FetchCover { .. } => "fetching cover".to_string(),
+        Cmd::CoversWanted(_) => "covers wanted".to_string(),
+        Cmd::RefreshDevice => "discovering device".to_string(),
+        Cmd::DeviceList(path) => format!("listing {path}"),
+        Cmd::RescanStaging => "scanning staging dir".to_string(),
+        Cmd::ConvertStaged => "converting staged books".to_string(),
+        Cmd::ClearStaging => "clearing staging dir".to_string(),
+        Cmd::UploadStaged(idxs, dest) => format!("uploading {} books to {dest}", idxs.len()),
+        Cmd::DeviceDownload(path) => {
+            format!("downloading {}", path.rsplit('/').next().unwrap_or(path))
+        }
+        Cmd::DeviceDelete(path) => format!("deleting {path}"),
+        Cmd::DeviceMkdir(parent, name) => format!("creating folder {name} in {parent}"),
+        Cmd::ApplyConfig(_) => "applying settings".to_string(),
+    }
+}

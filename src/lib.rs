@@ -10,6 +10,14 @@ pub mod http;
 pub mod mock;
 pub mod opds;
 pub mod tree;
+pub mod ui;
+
+/// `--name VALUE` from an argv slice; `None` when the flag is absent or last.
+pub fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
 
 /// Debug logging on stderr: `RUST_LOG` wins if set, otherwise the xtesync crate logs
 /// at debug, so discovery sends, replies, and mock traffic are visible from a

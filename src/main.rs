@@ -9,14 +9,9 @@ use xtesync::app::{App, worker};
 use xtesync::config::{Config, OpdsConfig};
 use xtesync::device::DeviceClient;
 use xtesync::discovery::{DISCOVERY_PORT, broadcast_targets, discover};
+use xtesync::flag;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 use xtesync::opds::OpdsClient;
-
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1).cloned())
-}
 
 fn main() -> Result<()> {
     xtesync::init_logging();

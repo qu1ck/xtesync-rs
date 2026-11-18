@@ -1,0 +1,184 @@
+//! Panel layout and the config file: separator drags, panel widths, and the exit
+//! write.
+
+use crate::common::*;
+
+#[test]
+fn exiting_writes_the_config_even_without_a_worker() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
+    let mut app = app();
+    app.settings_open = true;
+    app.settings_draft.opds.base_url = "http://cfg.local/opds".to_string();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save button painted"),
+    );
+    assert!(!path.exists(), "Save wrote the config file mid-session");
+
+    // The exit hook writes on the UI thread, so closing the app right after Save
+    // keeps the write; no worker has to drain the command queue.
+    app.save_on_exit();
+    let written = std::fs::read_to_string(&path).expect("exit wrote the config file");
+    assert!(
+        written.contains("http://cfg.local/opds"),
+        "draft not on disk:\n{written}"
+    );
+}
+
+#[test]
+fn dragging_the_separators_resizes_and_persists_the_panels() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, &mut app, 2);
+    assert_eq!(
+        (app.staging_width, app.device_width),
+        (265.0, 300.0),
+        "the config widths drive the starting layout"
+    );
+
+    // egui sizes a side panel by the pointer's distance from the panel's far edge, so
+    // each separator grab is just inside its panel and the width after a drag is the
+    // pointer's final x measured from that edge. Staging sits between the book panel
+    // and the device pane, so its separator is its left edge at 1150 - 300 - 265 =
+    // 585. Pressing at 583 and dragging 122px left puts the pointer at 461, so the
+    // panel grows to 850 - 461 = 389.
+    drag_separator(&ctx, &mut app, 583.0, -122.0);
+    assert_eq!(
+        app.staging_width, 389.0,
+        "the staging panel did not follow the drag"
+    );
+
+    // The device pane's separator is its left edge at 1150 - 300 = 850, so pressing
+    // at 852 and dragging 62px left puts the pointer at 790: 1150 - 790 = 360. The
+    // book panel absorbs the change, so staging keeps its width.
+    drag_separator(&ctx, &mut app, 852.0, -62.0);
+    assert_eq!(
+        app.device_width, 360.0,
+        "the device pane did not follow the drag"
+    );
+    assert_eq!(
+        app.staging_width, 389.0,
+        "the device drag changed the staging panel's width"
+    );
+
+    // Staging's own limits, at both ends. Staging now spans 401..790 (device 360), so
+    // its separator is its left edge at x = 401. Pressing at 402 and dragging 400px
+    // left asks for 790 - 2 = 788, past the 600 maximum, so the limit binds and the
+    // panel stops at 600. Dragging one panel's separator moves only that panel.
+    drag_separator(&ctx, &mut app, 402.0, -400.0);
+    assert_eq!(
+        app.staging_width, 600.0,
+        "the staging panel ran past its maximum"
+    );
+
+    // A right drag of the same separator (now at 790 - 600 = 190) asks for
+    // 790 - 592 = 198, under the 265 minimum, so the panel stops at that limit.
+    // Pressing at 192, 2px inside the panel and clear of the book panel's edge,
+    // keeps the book panel's width the only thing that changes.
+    drag_separator(&ctx, &mut app, 192.0, 400.0);
+    assert_eq!(
+        app.staging_width, 265.0,
+        "the staging panel shrank below its minimum"
+    );
+    assert_eq!(
+        app.device_width, 360.0,
+        "the staging shrink moved the device pane's edge"
+    );
+
+    // The config file is written nowhere while the app runs: startup, drags, and
+    // releases left it absent.
+    assert!(
+        !tmp.path().join("config.toml").exists(),
+        "dragging a separator wrote the config file"
+    );
+
+    // The exit hook, `App::save`, is the app's only write.
+    app.save_on_exit();
+    let saved = Config::load().expect("config file written at exit");
+    assert_eq!(
+        (saved.gui.staging_width, saved.gui.device_width),
+        (265.0, 360.0),
+        "the widths the app exits with are written to the config file"
+    );
+
+    // Nothing changed after that write, so exiting again writes nothing.
+    std::fs::remove_file(tmp.path().join("config.toml")).expect("remove the written file");
+    app.save_on_exit();
+    assert!(
+        !tmp.path().join("config.toml").exists(),
+        "an unchanged config is rewritten at exit"
+    );
+}
+
+#[test]
+fn the_config_file_is_written_only_when_the_app_exits() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
+
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, &mut app, 2);
+    assert!(!path.exists(), "starting up must not write the config file");
+
+    // The width tracks the pointer during the drag and lands on release; the file
+    // stays untouched through both. Staging's separator is its left edge at 585, so
+    // pressing at 583 and dragging to 461 asks for 850 - 461 = 389.
+    press_separator(
+        &ctx,
+        &mut app,
+        egui::Pos2::new(583.0, 500.0),
+        egui::Pos2::new(461.0, 500.0),
+    );
+    release_separator(&ctx, &mut app, egui::Pos2::new(461.0, 500.0));
+    assert!(
+        (app.staging_width - 389.0).abs() < 1.0,
+        "the staging panel did not follow the drag: {}",
+        app.staging_width
+    );
+    assert!(
+        !path.exists(),
+        "the config file was written while the app was running"
+    );
+
+    // Closing the window is eframe's shutdown path, which calls `on_exit`.
+    eframe::App::on_exit(&mut app, None);
+    let saved = Config::load().expect("config file written at exit");
+    assert!(
+        (saved.gui.staging_width - 389.0).abs() < 1.0,
+        "the released width was not written at exit: {}",
+        saved.gui.staging_width
+    );
+}
+
+#[test]
+fn config_panel_widths_are_clamped_to_the_drag_limits() {
+    let mut cfg = Config::default();
+    cfg.gui.staging_width = 90.0;
+    cfg.gui.device_width = 900.0;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, cfg);
+    let ctx = egui::Context::default();
+    let _ = render(&ctx, &mut app, 2);
+    assert_eq!(
+        (app.staging_width, app.device_width),
+        (265.0, 700.0),
+        "out-of-range config widths are clamped to the separator limits at startup"
+    );
+}

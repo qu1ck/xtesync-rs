@@ -3,13 +3,8 @@
 
 use anyhow::Result;
 
+use xtesync::flag;
 use xtesync::mock::{MockOpdsConfig, start_mock_opds};
-
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1).cloned())
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {

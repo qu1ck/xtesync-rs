@@ -120,6 +120,32 @@ async fn search_matches_title_and_author() {
 }
 
 #[tokio::test]
+async fn search_queries_with_spaces_and_ampersands_survive_the_template() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let by_author = client
+        .search("frank herbert")
+        .await
+        .expect("search frank herbert")
+        .1;
+    assert_eq!(
+        by_author.entries.len(),
+        1,
+        "the '+' encoding round-trips: {by_author:?}"
+    );
+    assert_eq!(by_author.entries[0].title, "Dune");
+    let punct = client
+        .search("dune & co")
+        .await
+        .expect("search dune & co")
+        .1;
+    assert!(
+        punct.entries.is_empty(),
+        "%26 must not break the query: {punct:?}"
+    );
+}
+
+#[tokio::test]
 async fn acquisition_download_writes_an_epub_file() {
     let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
     let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
