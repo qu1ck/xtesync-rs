@@ -5,6 +5,7 @@ pub mod config;
 pub mod covers;
 pub mod device;
 pub mod discovery;
+pub mod epub;
 pub mod html;
 pub mod http;
 pub mod mock;

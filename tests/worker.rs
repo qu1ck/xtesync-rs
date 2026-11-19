@@ -26,6 +26,19 @@ async fn recv_non_cover(rx: &mut mpsc::Receiver<Ev>) -> Ev {
     }
 }
 
+/// The conversion batch answers with per-step `Ev::ConversionProgress` and a
+/// per-book `Ev::Info` completion line before `Ev::Converted`; the conversion
+/// assertions only care about the batch events, so skip the stream.
+async fn recv_conversion(rx: &mut mpsc::Receiver<Ev>) -> Ev {
+    loop {
+        match rx.recv().await {
+            Some(Ev::ConversionProgress { .. } | Ev::Info(_)) => continue,
+            Some(ev) => return ev,
+            None => panic!("event channel closed"),
+        }
+    }
+}
+
 /// `$XTESYNC_CONFIG` is process-global; the two tests that use the config file take this lock
 /// so they never set it against each other.
 static CFG_ENV: std::sync::LazyLock<tokio::sync::Mutex<()>> =
@@ -95,7 +108,7 @@ async fn refresh_device_reports_status_from_manual_host() {
     let (cfg, targets, _tmp) = fixtures().await;
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     tx_cmd.send(Cmd::RefreshDevice).expect("send");
     match recv_non_cover(&mut rx_ev).await {
@@ -124,7 +137,7 @@ async fn status_success_queues_a_folder_listing() {
     );
 
     // Give the worker the channel: resolve the device, then list a real folder.
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
     tx_cmd.send(Cmd::RefreshDevice).expect("send");
     tx_cmd
         .send(Cmd::DeviceList("/Books".to_string()))
@@ -150,7 +163,7 @@ async fn upload_requires_the_book_to_be_downloaded_first() {
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     // The worker's book list comes from a real feed; UI indices index into it.
     tx_cmd
@@ -184,7 +197,7 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     tx_cmd
         .send(Cmd::OpenFeed {
@@ -250,7 +263,7 @@ async fn clear_staging_deletes_every_staged_file() {
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     tx_cmd.send(Cmd::RescanStaging).expect("send");
     match recv_non_cover(&mut rx_ev).await {
@@ -287,7 +300,7 @@ async fn a_blank_opds_base_url_keeps_the_staging_and_device_paths_working() {
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     // The worker reports the bad config once and keeps serving the rest of the commands.
     match rx_ev.recv().await.expect("config error") {
@@ -320,28 +333,183 @@ async fn a_blank_opds_base_url_keeps_the_staging_and_device_paths_working() {
 }
 
 #[tokio::test]
-async fn convert_is_a_no_op_that_relists() {
+async fn convert_optimizes_every_staged_book() {
     let (cfg, targets, _tmp) = fixtures().await;
     let staging = cfg.staging_dir();
     std::fs::create_dir_all(&staging).expect("staging dir");
-    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    std::fs::write(staging.join("A.epub"), xtesync::mock::fixtures::rich_epub()).expect("A.epub");
+    std::fs::write(
+        staging.join("B.epub"),
+        xtesync::mock::fixtures::sample_epub(),
+    )
+    .expect("B.epub");
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     tx_cmd.send(Cmd::ConvertStaged).expect("send");
-    match recv_non_cover(&mut rx_ev).await {
-        Ev::Staged { files, msg } => {
-            assert_eq!(files.len(), 1, "the staged file is still listed: {files:?}");
-            assert_eq!(files[0].name, "A.epub");
-            assert_eq!(msg, "conversion is not implemented", "{msg}");
+    match recv_conversion(&mut rx_ev).await {
+        Ev::Converted { reports, .. } => {
+            assert_eq!(reports.len(), 2, "one report per staged book: {reports:?}");
+            assert_eq!(reports[0].0, "A.epub");
+            assert_eq!(reports[1].0, "B.epub");
+            let r = &reports[0].1;
+            assert!(r.success, "report error: {}", r.error);
+            assert!(r.images_converted >= 3, "formats: {:?}", r.formats);
+            assert!(r.fonts_removed >= 1, "fonts: {}", r.fonts_removed);
+            assert!(r.optimized_size < r.original_size, "no size win");
+            assert_eq!(r.output_name, "The Sample Book");
         }
-        other => panic!("expected Staged, got {other:?}"),
+        other => panic!("expected Converted, got {other:?}"),
     }
     assert!(
-        staging.join("A.epub").is_file(),
-        "Convert changed nothing on disk"
+        !staging.join("A.epub").exists(),
+        "the optimized file replaces the original"
+    );
+    assert!(
+        staging.join("A optimized.epub").is_file(),
+        "the optimized book is staged"
+    );
+    // B.epub is a fixture sample with no title meta: format_filename falls back to
+    // "book", and the pipeline runs on it too.
+    assert!(staging.join("B optimized.epub").is_file());
+}
+
+#[tokio::test]
+async fn convert_reports_drm_books_without_touching_them() {
+    let mut files = xtesync::mock::fixtures::rich_epub_files();
+    files.push((
+        "META-INF/encryption.xml".to_string(),
+        b"<?xml version=\"1.0\"?><enc:recrypt name=\"AllFiles\" xmlns:enc=\"http://www.w3.org/2001/07/epub/encryption/\"><enc:algorithm identifier=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep\"></enc:algorithm><enc:file-list><enc:file full-path=\"OEBPS/chapter1.xhtml\"/></enc:file-list></enc:recrypt>".to_vec(),
+    ));
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(
+        staging.join("Locked.epub"),
+        xtesync::mock::fixtures::zip_store(&refs),
+    )
+    .expect("Locked.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    match recv_conversion(&mut rx_ev).await {
+        Ev::Converted { reports, .. } => {
+            assert_eq!(reports.len(), 1);
+            let r = &reports[0].1;
+            assert!(!r.success);
+            assert!(r.error.contains("DRM"), "error: {}", r.error);
+        }
+        other => panic!("expected Converted, got {other:?}"),
+    }
+    assert!(staging.join("Locked.epub").is_file(), "the DRM book stays");
+    assert!(!staging.join("Locked optimized.epub").exists());
+}
+
+#[tokio::test]
+async fn conversion_streams_per_step_progress_events() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), xtesync::mock::fixtures::rich_epub()).expect("A.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(32);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    let mut progress: Vec<(String, f32)> = Vec::new();
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::ConversionProgress { text, fraction } => progress.push((text, fraction)),
+            Ev::Converted { reports, msg } => {
+                assert_eq!(reports.len(), 1);
+                assert!(msg.contains("converted"), "msg: {msg}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        progress
+            .iter()
+            .any(|(t, _)| t.contains("Book 1/1 [A]") && t.contains("step 1/20")),
+        "first step: {progress:?}"
+    );
+    assert!(
+        progress.iter().any(|(t, _)| t.contains("images")),
+        "image step: {progress:?}"
+    );
+    let last = progress.last().expect("steps");
+    assert!(
+        last.1 > 0.9 && last.1 <= 1.0,
+        "the last step finishes the book: {}",
+        last.1
+    );
+    assert!(
+        progress.windows(2).all(|w| w[0].1 <= w[1].1),
+        "the fraction never goes backwards"
+    );
+}
+
+#[tokio::test]
+async fn cancel_stops_the_conversion_after_the_current_book() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), xtesync::mock::fixtures::rich_epub()).expect("A.epub");
+    std::fs::write(
+        staging.join("B.epub"),
+        xtesync::mock::fixtures::sample_epub(),
+    )
+    .expect("B.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(32);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    // The first book's completion announcement is the cue to cancel; the queued
+    // `ConvertStep` for book B then checks the flag instead of converting.
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::Info(msg) if msg.contains("book 1/2") => break,
+            Ev::Converted { reports, .. } => {
+                panic!("conversion finished before the cancel: {reports:?}")
+            }
+            _ => {}
+        }
+    }
+    tx_cmd.send(Cmd::CancelConvert).expect("send");
+    // Progress events for the cancelled book may already be queued; the batch
+    // end is the `Converted` event with only book A in the reports.
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::ConversionProgress { .. } => {}
+            Ev::Converted { reports, msg } => {
+                assert_eq!(reports.len(), 1, "only book A is done: {reports:?}");
+                assert_eq!(reports[0].0, "A.epub");
+                assert!(msg.contains("cancelled"), "msg: {msg}");
+                break;
+            }
+            other => panic!("expected Converted, got {other:?}"),
+        }
+    }
+    assert!(
+        staging.join("A optimized.epub").is_file(),
+        "book A was converted"
+    );
+    assert!(
+        !staging.join("B optimized.epub").exists(),
+        "book B never got converted"
     );
 }
 
@@ -355,7 +523,7 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     unsafe { std::env::set_var("XTESYNC_CONFIG", &cfg_path) };
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     let mut new_cfg = cfg.clone();
     new_cfg.device.upload_dir = "/Library".to_string();
@@ -473,7 +641,7 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
     // Hand the queue to the worker: it applies the draft and reports; the config
     // file stays untouched while the app runs.
     let (tx_ev, mut rx_ev) = mpsc::channel(32);
-    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));
     for cmd in queued {
         tx_cmd.send(cmd).expect("feed worker");
     }
@@ -508,7 +676,7 @@ async fn a_slow_cover_download_does_not_block_navigation() {
     let base = cfg.opds.base_url.clone();
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     // The mock answers this cover 5 seconds late; the job runs on the pool.
     let slow = format!("{base}/1/cover?delay=5");
@@ -538,7 +706,7 @@ async fn navigating_away_cancels_an_unwanted_cover_job() {
     let base = cfg.opds.base_url.clone();
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
-    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
 
     let slow = format!("{base}/1/cover?delay=3");
     tx_cmd

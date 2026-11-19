@@ -37,10 +37,24 @@ pkill Xvfb
 
 `cargo run --bin xtesync -- --smoke` works for the headless self-check (the `--smoke`
 path never opens a window, so no display is needed, and `--bin` is required because the
-package has three binaries). `xvfb-run` itself exits 1 on this box for any command
+package has four binaries). `xvfb-run` itself exits 1 on this box for any command
 (`xvfb-run -a /bin/true` → 1), so run `--smoke` without it; `xvfb-run` alone does not
 fix the GLX segfault for
 a windowed run.
+
+## xteconvert: headless CLI optimizer
+
+`cargo run --bin xteconvert -- [flags] file.epub ...` runs the same epubkit
+pipeline as the Convert button, no display needed. Every step flag defaults to
+on; `--no-<flag>` turns it off (`--no-images`, `--no-grayscale`, `--no-dither`,
+`--no-quantize`, `--no-contrast`, `--no-light-novel`, `--no-strip-attrs`,
+`--no-unused-css`, `--no-fonts`, `--no-whitespace`, `--no-text-cleanup`,
+`--no-normalize-quotes`, `--no-generate-cover`, `--no-svg-cover`,
+`--no-clean-metadata`, `--no-fix-toc`). Device preset `--x4` (default, 480x800)
+or `--x3` (528x792). Output is `<input stem>.opt.epub` next to the input, or
+`--out <dir>`. The log prints a timestamped `Processing book x/y, step m/20`
+line per pipeline step; exit code 1 if any book failed. Good way to verify the
+pipeline on real books without the GUI.
 
 ## UI verification without a window
 

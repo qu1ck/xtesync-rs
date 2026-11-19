@@ -53,6 +53,78 @@ fn default_staging_dir() -> String {
     "$HOME/.cache/xtesync".to_string()
 }
 
+/// EPUB conversion pipeline: device preset ("x4" = 480x800, "x3" = 528x792), the image
+/// dithering choice, and a toggle for every pipeline step. Every toggle defaults to on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OptimizeConfig {
+    #[serde(default = "default_device")]
+    pub device: String,
+    #[serde(default = "default_true")]
+    pub images: bool,
+    #[serde(default = "default_true")]
+    pub grayscale: bool,
+    #[serde(default = "default_true")]
+    pub dither: bool,
+    #[serde(default = "default_true")]
+    pub quantize: bool,
+    #[serde(default = "default_true")]
+    pub contrast: bool,
+    #[serde(default = "default_true")]
+    pub light_novel: bool,
+    #[serde(default = "default_true")]
+    pub strip_attrs: bool,
+    #[serde(default = "default_true")]
+    pub unused_css: bool,
+    #[serde(default = "default_true")]
+    pub fonts: bool,
+    #[serde(default = "default_true")]
+    pub whitespace: bool,
+    #[serde(default = "default_true")]
+    pub text_cleanup: bool,
+    #[serde(default = "default_true")]
+    pub normalize_quotes: bool,
+    #[serde(default = "default_true")]
+    pub generate_cover: bool,
+    #[serde(default = "default_true")]
+    pub svg_cover: bool,
+    #[serde(default = "default_true")]
+    pub clean_metadata: bool,
+    #[serde(default = "default_true")]
+    pub fix_toc: bool,
+}
+
+fn default_device() -> String {
+    "x4".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for OptimizeConfig {
+    fn default() -> Self {
+        Self {
+            device: default_device(),
+            images: true,
+            grayscale: true,
+            dither: true,
+            quantize: true,
+            contrast: true,
+            light_novel: true,
+            strip_attrs: true,
+            unused_css: true,
+            fonts: true,
+            whitespace: true,
+            text_cleanup: true,
+            normalize_quotes: true,
+            generate_cover: true,
+            svg_cover: true,
+            clean_metadata: true,
+            fix_toc: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GuiConfig {
     #[serde(default = "default_theme")]
@@ -104,6 +176,8 @@ pub struct Config {
     pub paths: PathsConfig,
     #[serde(default)]
     pub gui: GuiConfig,
+    #[serde(default)]
+    pub optimize: OptimizeConfig,
 }
 
 impl Config {
@@ -193,6 +267,27 @@ mod tests {
         let back: Config = toml::from_str(&body).unwrap();
         assert_eq!(cfg, back);
         assert_eq!(cfg.device.upload_dir, "/Books");
+        assert_eq!(cfg.optimize.device, "x4");
+        assert!(cfg.optimize.dither, "dithering defaults to on");
+        assert!(
+            cfg.optimize.images && cfg.optimize.fix_toc,
+            "every toggle defaults on"
+        );
+        assert!(
+            body.contains("[optimize]") && body.contains("device = \"x4\""),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn optimize_section_fills_defaults() {
+        let cfg: Config = toml::from_str("[optimize]\ndither = false\n").unwrap();
+        assert_eq!(cfg.optimize.device, "x4");
+        assert!(!cfg.optimize.dither);
+        assert!(
+            cfg.optimize.images,
+            "a partial section keeps the other defaults"
+        );
     }
 
     #[test]

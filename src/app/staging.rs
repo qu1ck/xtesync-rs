@@ -14,6 +14,10 @@ impl App {
             }
             if small_button(ui, "Convert") {
                 self.send(Cmd::ConvertStaged);
+                self.convert_active = true;
+                self.convert_text = "starting conversion".to_string();
+                self.convert_fraction = 0.0;
+                self.convert_opened = self.frame;
             }
             if small_button(ui, ">>") {
                 self.send(Cmd::UploadStaged(

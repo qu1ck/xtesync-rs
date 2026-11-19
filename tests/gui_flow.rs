@@ -53,7 +53,7 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
     let (cfg, targets, _tmp) = fixtures().await;
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, rx_ev) = mpsc::channel(32);
-    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));
     let mut app = App::new(tx_cmd, rx_ev, cfg);
 
     drain(&mut app, 20).await;
@@ -206,7 +206,7 @@ async fn discovered_device_lists_files_on_its_advertised_port() {
     let targets = vec![SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, rx_ev) = mpsc::channel(32);
-    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));
     let mut app = App::new(tx_cmd, rx_ev, cfg);
     drain(&mut app, 20).await;
     assert!(
@@ -263,7 +263,7 @@ async fn a_full_page_of_books_fetches_every_advertised_cover() {
     let base = cfg.opds.base_url.clone();
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, rx_ev) = mpsc::channel(32);
-    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev));
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));
     let mut app = App::new(tx_cmd, rx_ev, cfg);
     drain(&mut app, 20).await;
 

@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -24,22 +26,48 @@ pub struct WorkerState {
     /// Cached device folder listings (path -> children) for the tree.
     listings: HashMap<String, Vec<FileEntry>>,
     client: Option<DeviceClient>,
+    /// The staged `.epub` names left in the running conversion, in staged order,
+    /// the index in flight, the reports done so far, and the cancel request.
+    /// `ConvertStaged` fills the queue and converts one book per command turn;
+    /// the worker queues `Cmd::ConvertStep` to itself between books.
+    convert_queue: Vec<String>,
+    convert_pos: usize,
+    convert_reports: Vec<(String, crate::epub::BookReport)>,
+    convert_cancelled: bool,
+    /// Shared with the running `optimize()` so a cancel stops the pipeline at a
+    /// step boundary, mid-book, not just between books.
+    convert_cancel: Arc<AtomicBool>,
+}
+
+/// The command channels threaded through `run` and `convert_book`.
+struct RunCtx<'a> {
+    rx: &'a mut mpsc::UnboundedReceiver<Cmd>,
+    tx: &'a mpsc::Sender<Ev>,
+    cmd_tx: &'a mpsc::UnboundedSender<Cmd>,
 }
 
 /// Runs the command worker: OPDS + device clients against the configured servers.
+/// `cmd_tx` lets the conversion loop queue `Cmd::ConvertStep` to itself between
+/// books, so a `Cmd::CancelConvert` from the UI lands between two books.
 pub async fn worker(
     cfg: Config,
     targets: Vec<SocketAddr>,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     tx: mpsc::Sender<Ev>,
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
 ) {
+    let mut ctx = RunCtx {
+        rx: &mut rx,
+        tx: &tx,
+        cmd_tx: &cmd_tx,
+    };
     let mut cfg = cfg;
     let mut opds = match OpdsClient::new(&cfg.opds) {
         Ok(c) => Some(c),
         Err(e) => {
             // A blank or bad `base_url` must not end the worker: the device and staging
             // commands keep answering, and the OPDS ones report the config problem.
-            let _ = tx.send(Ev::Error(e.to_string())).await;
+            let _ = ctx.tx.send(Ev::Error(e.to_string())).await;
             None
         }
     };
@@ -47,7 +75,7 @@ pub async fn worker(
     // Cover downloads run as jobs on the runtime's thread pool; the command loop never
     // waits for them, so navigation stays responsive while thumbnails stream in.
     let mut jobs: HashMap<String, JoinHandle<()>> = HashMap::new();
-    while let Some(cmd) = rx.recv().await {
+    while let Some(cmd) = ctx.rx.recv().await {
         match cmd {
             Cmd::FetchCover { url } => {
                 if jobs.contains_key(&url) {
@@ -56,11 +84,11 @@ pub async fn worker(
                 let Some(client) = opds.clone() else {
                     // Nothing to fetch with: report the cover as missing so the row
                     // stops asking for it.
-                    let _ = tx.send(Ev::NoCover { url }).await;
+                    let _ = ctx.tx.send(Ev::NoCover { url }).await;
                     continue;
                 };
                 let size = cfg.cover_size();
-                let tx = tx.clone();
+                let tx = ctx.tx.clone();
                 let job_url = url.clone();
                 let handle = tokio::spawn(async move {
                     for ev in cover_event(client, job_url, size).await {
@@ -79,7 +107,10 @@ pub async fn worker(
             }
             cmd => {
                 let started = std::time::Instant::now();
-                let (ev, rec) = run(&mut cfg, &targets, &mut opds, &mut state, cmd, started).await;
+                let (ev, rec) = run(
+                    &mut cfg, &targets, &mut opds, &mut state, &mut ctx, cmd, started,
+                )
+                .await;
                 if let Some(r) = rec
                     && tx
                         .send(Ev::Http {
@@ -92,7 +123,7 @@ pub async fn worker(
                 {
                     break;
                 }
-                if tx.send(ev).await.is_err() {
+                if ctx.tx.send(ev).await.is_err() {
                     break;
                 }
             }
@@ -224,11 +255,133 @@ fn batch_msg(
     }
 }
 
+/// Convert one queued book: `optimize` runs on a blocking thread, so neither the
+/// command loop nor the GUI thread does the pipeline work, and the driver's
+/// progress hook sends `Ev::ConversionProgress` from inside the book. When more
+/// books remain the worker queues `Cmd::ConvertStep` to itself; the last book
+/// answers with `Ev::Converted`.
+async fn convert_book(cfg: &Config, state: &mut WorkerState, ctx: &mut RunCtx<'_>) -> Ev {
+    // Pick up a cancel the UI sent while this book was queued (the worker queued
+    // `ConvertStep` first, so it reaches the channel ahead of `CancelConvert`);
+    // any other command goes back into the channel for the command loop.
+    while let Ok(c) = ctx.rx.try_recv() {
+        match c {
+            Cmd::CancelConvert => {
+                state.convert_cancelled = true;
+                state.convert_cancel.store(true, Ordering::Relaxed);
+            }
+            other => {
+                let _ = ctx.cmd_tx.send(other);
+            }
+        }
+    }
+    if state.convert_cancelled {
+        let n = state.convert_reports.len();
+        return convert_done(state, format!("conversion cancelled, {n} books done"));
+    }
+    let idx = state.convert_pos;
+    let total = state.convert_queue.len();
+    let name = state.convert_queue[idx].clone();
+    let stem = name.strip_suffix(".epub").unwrap_or(&name).to_string();
+    let dir = cfg.staging_dir();
+    let opt = cfg.optimize.clone();
+    let input = dir.join(&name);
+    let out_path = dir.join(format!("{stem} optimized.epub"));
+    let staged_input = input.clone();
+    let ev_tx = ctx.tx.clone();
+    let book = (idx + 1, total);
+    let book_name = stem.clone();
+    let cancel = state.convert_cancel.clone();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        crate::epub::optimize(
+            &input,
+            &out_path,
+            &opt,
+            book,
+            Some(&move |step, desc| {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let fraction = (book.0 - 1) as f32 + step as f32 / 20.0;
+                let _ = ev_tx.blocking_send(Ev::ConversionProgress {
+                    text: format!(
+                        "Book {}/{} [{}], step {}/20: {desc}",
+                        book.0, book.1, book_name, step
+                    ),
+                    fraction: fraction / book.1 as f32,
+                });
+                true
+            }),
+        )
+    });
+    // The command loop is blocked here while a book runs, so drain `rx` in the
+    // select: a `CancelConvert` from the UI lands mid-book and the `optimize()`
+    // step callback sees the flag at the next step boundary.
+    let report = loop {
+        tokio::select! {
+            r = &mut handle => break r,
+            c = ctx.rx.recv() => {
+                match c {
+                    Some(Cmd::CancelConvert) => {
+                        state.convert_cancelled = true;
+                        state.convert_cancel.store(true, Ordering::Relaxed);
+                    }
+                    Some(other) => {
+                        let _ = ctx.cmd_tx.send(other);
+                    }
+                    None => {
+                        break handle.await;
+                    }
+                }
+            }
+        }
+    };
+    if state.convert_cancel.load(Ordering::Relaxed) {
+        // The pipeline stopped at a step boundary before packaging; the book is
+        // not converted, the batch ends with the reports done so far.
+        state.convert_cancelled = true;
+        let n = state.convert_reports.len();
+        return convert_done(state, format!("conversion cancelled, {n} books done"));
+    }
+    let r = match report {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => crate::epub::BookReport {
+            error: e.to_string(),
+            ..Default::default()
+        },
+        Err(e) => crate::epub::BookReport {
+            error: format!("conversion job crashed: {e}"),
+            ..Default::default()
+        },
+    };
+    if r.success {
+        // The optimized file replaces the original in staging.
+        let _ = std::fs::remove_file(&staged_input);
+    }
+    state.convert_reports.push((name, r));
+    if idx + 1 < total {
+        let _ = ctx.cmd_tx.send(Cmd::ConvertStep);
+        Ev::Info(format!("converted book {}/{} [{}]", idx + 1, total, stem))
+    } else {
+        convert_done(state, "all books converted".to_string())
+    }
+}
+
+/// Close the conversion batch: the reports of the books done so far travel as
+/// `Ev::Converted`; the queue resets so the next ConvertStaged starts fresh.
+fn convert_done(state: &mut WorkerState, msg: String) -> Ev {
+    state.convert_queue.clear();
+    state.convert_pos = 0;
+    let reports = state.convert_reports.clone();
+    Ev::Converted { reports, msg }
+}
+
 async fn run(
     cfg: &mut Config,
     targets: &[SocketAddr],
     opds: &mut Option<OpdsClient>,
     state: &mut WorkerState,
+    ctx: &mut RunCtx<'_>,
     cmd: Cmd,
     started: std::time::Instant,
 ) -> (Ev, Option<LastRequest>) {
@@ -321,13 +474,53 @@ async fn run(
             }
             Ev::Staged { files, msg }
         }
-        Cmd::ConvertStaged => match rescan(cfg, state) {
-            Ok(files) => Ev::Staged {
-                files,
-                msg: "conversion is not implemented".to_string(),
-            },
-            Err(e) => Ev::Error(format!("scanning staging dir failed: {e}")),
-        },
+        Cmd::ConvertStaged => {
+            let files = match rescan(cfg, state) {
+                Ok(f) => f,
+                Err(e) => return (Ev::Error(format!("scanning staging dir failed: {e}")), None),
+            };
+            state.convert_queue = files
+                .into_iter()
+                .filter(|f| f.name.to_ascii_lowercase().ends_with(".epub"))
+                .map(|f| f.name)
+                .collect();
+            state.convert_pos = 0;
+            state.convert_reports.clear();
+            state.convert_cancelled = false;
+            state.convert_cancel.store(false, Ordering::Relaxed);
+            if state.convert_queue.is_empty() {
+                return (
+                    Ev::Converted {
+                        reports: Vec::new(),
+                        msg: "no .epub files staged".to_string(),
+                    },
+                    None,
+                );
+            }
+            convert_book(cfg, state, ctx).await
+        }
+        Cmd::ConvertStep => {
+            // The book queued last turn is done; stop the batch when the UI asked to.
+            if state.convert_cancelled {
+                let n = state.convert_reports.len();
+                convert_done(state, format!("conversion cancelled, {n} books done"))
+            } else {
+                state.convert_pos += 1;
+                if state.convert_pos >= state.convert_queue.len() {
+                    convert_done(state, "all books converted".to_string())
+                } else {
+                    convert_book(cfg, state, ctx).await
+                }
+            }
+        }
+        Cmd::CancelConvert => {
+            // The flag is checked by the next `ConvertStep` and by the in-flight
+            // `optimize()` at each step boundary, so the book in flight stops
+            // before packaging.
+            state.convert_cancelled = true;
+            state.convert_cancel.store(true, Ordering::Relaxed);
+            Ev::Info("conversion cancel requested".to_string())
+        }
         Cmd::ClearStaging => {
             let dir = cfg.staging_dir();
             let mut removed = 0usize;

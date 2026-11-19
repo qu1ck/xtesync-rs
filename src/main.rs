@@ -55,6 +55,7 @@ fn main() -> Result<()> {
         broadcast_targets(DISCOVERY_PORT),
         rx_cmd,
         tx_ev,
+        tx_cmd.clone(),
     ));
     let app_cfg = cfg.clone();
     let options = eframe::NativeOptions {

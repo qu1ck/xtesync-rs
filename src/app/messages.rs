@@ -26,8 +26,15 @@ pub enum Cmd {
     DeviceList(String),
     /// Scan the staging dir; answered by `Ev::Staged`.
     RescanStaging,
-    /// Convert every staged book. No-op for now: re-scans and reports.
+    /// Convert every staged `.epub`, one book per command turn; answered by
+    /// `Ev::ConversionProgress` per pipeline step and `Ev::Converted` at the end.
     ConvertStaged,
+    /// The worker's own continuation in the conversion batch: convert the next
+    /// queued book, or finish the batch. Only `ConvertStaged` ever queues it.
+    ConvertStep,
+    /// Stop the running conversion after the current book; the worker answers with
+    /// `Ev::Converted` carrying the reports of the books done so far.
+    CancelConvert,
     /// Delete every file in the staging dir.
     ClearStaging,
     /// Upload every ticked staged file to `dest` (the folder picked in the tree).
@@ -72,6 +79,19 @@ pub enum Ev {
     Staged {
         files: Vec<StagedFile>,
         msg: String,
+    },
+    /// Every staged book converted; one `(staged name, report)` pair per book, in
+    /// staged order, plus the status line to show. The UI opens the summary modal
+    /// with these.
+    Converted {
+        reports: Vec<(String, crate::epub::BookReport)>,
+        msg: String,
+    },
+    /// One pipeline step of one book done, for the progress popup: the step text
+    /// ("Book 2/5 [Dracula], step 7/20: images: …") and the overall fraction.
+    ConversionProgress {
+        text: String,
+        fraction: f32,
     },
     Info(String),
     Warn(String),
@@ -122,6 +142,8 @@ pub(crate) fn status_words(cmd: &Cmd) -> String {
         Cmd::DeviceList(path) => format!("listing {path}"),
         Cmd::RescanStaging => "scanning staging dir".to_string(),
         Cmd::ConvertStaged => "converting staged books".to_string(),
+        Cmd::ConvertStep => "converting staged books".to_string(),
+        Cmd::CancelConvert => "cancelling conversion".to_string(),
         Cmd::ClearStaging => "clearing staging dir".to_string(),
         Cmd::UploadStaged(idxs, dest) => format!("uploading {} books to {dest}", idxs.len()),
         Cmd::DeviceDownload(path) => {

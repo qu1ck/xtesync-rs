@@ -47,9 +47,13 @@ pub fn modal(
 ) -> ModalOutcome {
     let theme = ctx.armas_theme();
     let mut action = ModalAction::Stay;
+    // The card is clamped to the window's client height, so the footer buttons are
+    // always on screen; long bodies scroll inside the card.
+    let card_h = ctx.input(|i| i.content_rect().height()) - 24.0;
     let mut dialog = armas::prelude::Dialog::new(egui::Id::new(spec.id))
         .title(spec.title)
         .size(spec.size)
+        .height(card_h.max(120.0))
         .closable(true)
         .open(true);
     let resp = dialog.show(ctx, &theme, |ui| {

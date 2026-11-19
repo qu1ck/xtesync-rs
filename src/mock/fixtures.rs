@@ -26,7 +26,7 @@ fn crc32(data: &[u8]) -> u32 {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
             crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xEDB6_63B6
+                (crc >> 1) ^ 0xEDB8_8320
             } else {
                 crc >> 1
             };
@@ -39,12 +39,190 @@ pub fn sample_epub() -> Vec<u8> {
     let files: Vec<(&str, &[u8])> = vec![
         ("mimetype", b"application/epub+zip"),
         ("META-INF/container.xml", b"<?xml version=\"1.0\"?><container version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
-        ("OEBPS/content.opf", b"<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata><dc:title xmlns:dc=\"http://purl.org/dc/terms/\">Sample</dc:title></metadata><manifest><item id=\"x\" href=\"content.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"x\"/></spine></package>"),
+        ("OEBPS/content.opf", b"<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata><dc:title xmlns:dc=\"http://purl.org/dc/elements/1.1/\">Sample</dc:title></metadata><manifest><item id=\"x\" href=\"content.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"x\"/></spine></package>"),
         ("OEBPS/content.xhtml", b"<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Sample</title></head><body><h1>Sample book</h1><p>xtesync fixture text.</p></body></html>"),
     ];
+    zip_store(&files)
+}
+
+/// A book that exercises every pipeline step: a RGB cover PNG that needs resize +
+/// JPEG conversion, a progressive-style color JPEG, CSS with store cruft
+/// (`@font-face`, colors, shadows, animations, letter-spacing), an embedded font,
+/// decorative attributes and empty paragraphs in the chapter, store metadata in the
+/// OPF, and a TOC whose anchors point at nonexistent ids.
+pub fn rich_epub() -> Vec<u8> {
+    let files = rich_epub_files();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    zip_store(&refs)
+}
+
+pub fn rich_epub_files() -> Vec<(String, Vec<u8>)> {
+    let cover = cover_png(900, 1500, 7);
+    let gray = cover_png(240, 320, 3);
+    let color = cover_jpeg(500, 400, 11);
+    let files: Vec<(&str, &[u8])> = vec![
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", b"<?xml version=\"1.0\"?><container version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
+        ("OEBPS/content.opf", b"\
+<?xml version=\"1.0\"?>\
+<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\">\
+<metadata>\
+<dc:title xmlns:dc=\"http://purl.org/dc/elements/1.1/\">The Sample Book</dc:title>\
+<dc:creator xmlns:dc=\"http://purl.org/dc/elements/1.1/\">Ann Author</dc:creator>\
+<dc:language xmlns:dc=\"http://purl.org/dc/elements/1.1/\">en</dc:language>\
+<dc:identifier xmlns:dc=\"http://purl.org/dc/elements/1.1/\">urn:uuid:xtesync-fixture</dc:identifier>\
+<dc:date xmlns:dc=\"http://purl.org/dc/elements/1.1/\">2026-01-01</dc:date>\
+<meta name=\"cover\" content=\"cover.png\"/>\
+<meta name=\"series:group\" content=\"My Series\"/>\
+<meta name=\"calibre:rating\" content=\"5\"/>\
+<meta name=\"calibre:user_metadata\" content=\"{}\"/>\
+<meta name=\"ibooks:version\" content=\"1\"/>\
+<meta name=\"amazon:asin\" content=\"B000000000\"/>\
+<meta name=\"kindle:position\" content=\"3101\"/>\
+<meta name=\"Sigil version\" content=\"3.3.2\"/>\
+<meta name=\"dtb:uid\" content=\"urn:uuid:xtesync-fixture\"/>\
+</metadata>\
+<manifest>\
+<item id=\"c1\" href=\"chapter1.xhtml\" media-type=\"application/xhtml+xml\"/>\
+<item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\
+<item id=\"cover\" href=\"cover.png\" media-type=\"image/png\"/>\
+<item id=\"gray\" href=\"gray.png\" media-type=\"image/png\"/>\
+<item id=\"color\" href=\"color.jpg\" media-type=\"image/jpeg\"/>\
+<item id=\"font\" href=\"font.otf\" media-type=\"application/vnd.ms-opentype\"/>\
+<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\
+<item id=\"toc\" href=\"toc.xhtml\" media-type=\"application/xhtml+xml\"/>\
+</manifest>\
+<spine toc=\"ncx\">\
+<itemref idref=\"c1\"/>\
+<itemref idref=\"toc\"/>\
+</spine>\
+<guide>\
+<reference type=\"toc\" title=\"Contents\" href=\"toc.xhtml\"/>\
+</guide>\
+</package>",
+        ),
+        ("OEBPS/chapter1.xhtml", b"\
+<?xml version=\"1.0\"?>\
+<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\">\
+<head>\
+<title>Chapter 1</title>\
+<link rel=\"stylesheet\" type=\"text/css\" href=\"style.css\"/>\
+<style type=\"text/css\">.drop { color: #008000; text-shadow: 0 2px 2px #000; }</style>\
+</head>\
+<body>\
+<div style=\"font-family: 'Noto'; margin: 1em\" class=\"chapter\" align=\"center\">\
+<h1 style=\"color: red\">Chapter One</h1>\
+<p>&nbsp;&nbsp;&nbsp;&nbsp;First paragraph with leading spaces.</p>\
+<p><span style=\"font-size: 0.9em\"><strong>Nested span strong</strong></span></p>\
+<p><em>Emphasis</em> <span>Span</span> <strong>Strong</strong></p>\
+<p align=\"center\" width=\"600\" height=\"200\" bgcolor=\"#ffeecc\" valign=\"top\" role=\"plain\" tabindex=\"2\" data-custom=\"x\" ifd-uuid=\"7\" onmouseover=\"boom()\">Decorated</p>\
+<p class=\"empty\"></p>\
+<div class=\"empty\"></div>\
+<div class=\"pagebreak\"/>\
+<p>Second paragraph, \xe2\x80\x9cquoted\xe2\x80\x9d \xe2\x80\x98single\xe2\x80\x99 \xe2\x80\x93dash\xe2\x80\x94.</p>\
+<img src=\"gray.png\" width=\"240\" height=\"320\"/>\
+<img src=\"color.jpg\" width=\"500\"/>\
+<p id=\"chapter1\">\xc2\xa0<br/>\xc2\xa0</p>\
+</div>\
+</body>\
+</html>",
+        ),
+        ("OEBPS/style.css", b"\
+@charset \"UTF-8\";\
+@font-face { font-family: 'Noto'; src: url('font.otf'); font-weight: normal; }\
+p { margin: 0; text-indent: 1em; line-height: 1.3em; }\
+h1 { font-family: 'Noto', serif; color: #008000; background-color: #f0f0f0; letter-spacing: 2px; word-spacing: 1em; }\
+.box { border-radius: 4px; box-shadow: 0 2px 4px #000; text-shadow: 0 2px 2px #000; }\
+.anim { transition: all 0.5s ease; animation: fade 2s; opacity: 0.5; }\
+.unused-rule { color: crimson; font-weight: bold; }\
+p.drop { text-transform: lowercase; }\
+@keyframes fade { from { opacity: 0 } to { opacity: 1 } }\
+",
+        ),
+        ("OEBPS/gray.png", &gray),
+        ("OEBPS/color.jpg", &color),
+        ("OEBPS/cover.png", &cover),
+        ("OEBPS/font.otf", b"OTTO\0\0\0\0"),
+        ("OEBPS/toc.ncx", b"\
+<?xml version=\"1.0\"?>\
+<ncx xmlns=\"urn:oisp:spec:ncx:04\" version=\"2005-1\">\
+<head>\
+<meta name=\"dtb:uid\" content=\"urn:uuid:xtesync-fixture\"/>\
+<meta name=\"dtb:depth\" content=\"1\"/>\
+<meta name=\"dtb:totalPageCount\" content=\"0\"/>\
+<meta name=\"dtb:maxPageNumber\" content=\"0\"/>\
+<meta name=\"dtb:document-title\" content=\"The Sample Book\"/>\
+<meta name=\"dtb:document-author\" content=\"Ann Author\"/>\
+</head>\
+<docbook level=\"0\" side=\"left\"/>\
+<navMap>\
+<content src=\"chapter1.xhtml\"/>\
+<navinfo>\
+<meta name=\"level-type\" content=\"normal\"/>\
+<navPoint class=\"level1\" id=\"nav1\" play-content=\"chapter1.xhtml\">\
+<content><text>Chapter One</text></content>\
+</navPoint>\
+</navinfo>\
+</navMap>\
+</ncx>",
+        ),
+        ("OEBPS/toc.xhtml", b"\
+<?xml version=\"1.0\"?>\
+<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/epub/\">\
+<head><title>Contents</title></head>\
+<body>\
+<nav epub:type=\"toc\" id=\"toc\">\
+<ol>\
+<li><a href=\"chapter1.xhtml#chapter1\">Chapter One</a></li>\
+<li><a href=\"chapter1.xhtml#missing\">Chapter Two</a></li>\
+</ol>\
+</nav>\
+</body>\
+</html>",
+        ),
+    ];
+    files
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_vec()))
+        .collect()
+}
+
+/// An RGB PNG built by the image crate (the fixture needs real image bytes).
+fn cover_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let mut img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> = image::ImageBuffer::new(w, h);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let r = ((x + seed * 17) % 256) as u8;
+        let g = ((y + seed * 29) % 256) as u8;
+        let b = ((x * y + seed) % 256) as u8;
+        *pixel = image::Rgb([r, g, b]);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .expect("encoding the mock PNG");
+    out.into_inner()
+}
+
+fn cover_jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let mut img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> = image::ImageBuffer::new(w, h);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let r = ((x + seed * 17) % 256) as u8;
+        let g = ((y + seed * 29) % 256) as u8;
+        let b = ((x * y + seed) % 256) as u8;
+        *pixel = image::Rgb([r, g, b]);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Jpeg)
+        .expect("encoding the mock JPEG");
+    out.into_inner()
+}
+
+pub fn zip_store(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
-    for (name, data) in &files {
+    for &(name, data) in files {
         let local_offset = out.len() as u32;
         let crc = crc32(data);
         out.extend_from_slice(b"PK\x03\x04");

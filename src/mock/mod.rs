@@ -8,7 +8,7 @@ pub mod fixtures;
 pub mod opds;
 
 pub use device::{MockDevice, mock_bind, start_mock_device};
-pub use fixtures::{cover_bytes, sample_epub};
+pub use fixtures::{cover_bytes, rich_epub, rich_epub_files, sample_epub, zip_store};
 pub use opds::{BOOKS, Book, MockOpds, MockOpdsConfig, SHELVES, opds_base_url, start_mock_opds};
 
 use bytes::Bytes;

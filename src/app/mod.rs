@@ -132,6 +132,17 @@ pub struct App {
     /// Window-close time for `--quit-after`; eframe's shutdown path then runs
     /// `on_exit`, the same as a window manager close.
     pub quit_after: Option<std::time::Instant>,
+    /// Per-book optimization reports from the last ConvertStaged run, in staged order.
+    pub summary: Vec<(String, crate::epub::BookReport)>,
+    /// Opens the conversion summary modal; cleared when it closes.
+    pub summary_open: bool,
+    /// The conversion progress popup: active from the Convert click until the batch
+    /// answers, the text of the last step the worker reported, the overall fraction,
+    /// and the frame the popup opened on.
+    pub convert_active: bool,
+    pub convert_text: String,
+    pub convert_fraction: f32,
+    pub convert_opened: usize,
     toasts: ToastManager,
 }
 impl App {
@@ -187,6 +198,12 @@ impl App {
             busy: false,
             pending: 0,
             quit_after: None,
+            summary: Vec::new(),
+            summary_open: false,
+            convert_active: false,
+            convert_text: String::new(),
+            convert_fraction: 0.0,
+            convert_opened: 0,
             toasts: ToastManager::new(),
             covers: CoverCache::default(),
             hovered_book: None,
@@ -377,9 +394,27 @@ impl App {
                 }
                 self.busy = false;
             }
+            Ev::Converted { reports, msg } => {
+                self.summary = reports;
+                self.summary_open = true;
+                self.convert_active = false;
+                self.status_line = msg.clone();
+                self.busy = false;
+                // Staging changed: optimized files replaced the originals.
+                self.send(Cmd::RescanStaging);
+            }
+            Ev::ConversionProgress { text, fraction } => {
+                self.convert_text = text;
+                self.convert_fraction = fraction;
+            }
             Ev::Info(msg) => {
                 self.status_line = msg.clone();
-                self.toasts.toast(msg);
+                // Per-book conversion progress belongs in the status bar and the
+                // progress popup; a toast for every book is noise. Errors stay
+                // toasts via `Ev::Error`.
+                if !(msg.starts_with("converted ") || msg.starts_with("conversion ")) {
+                    self.toasts.toast(msg);
+                }
                 // A device download lands in the staging dir, so the scan refreshes.
                 if self.status_line.starts_with("downloaded ") {
                     self.send(Cmd::RescanStaging);
@@ -510,6 +545,8 @@ impl App {
         });
         self.render_settings(ctx);
         self.render_new_folder(ctx);
+        self.render_convert_progress(ctx);
+        self.render_summary(ctx);
         self.toasts.show(ctx);
     }
 }

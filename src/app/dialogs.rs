@@ -21,68 +21,119 @@ impl App {
             ModalSpec {
                 id: "settings_modal",
                 title: "Settings".to_string(),
-                // Dialog pads 24 per side, so 432 fits the widest row (the 360-wide
-                // base_url input).
-                size: DialogSize::Custom(432.0),
+                // Dialog pads 24 per side, so 560 fits the widest row (the 360-wide
+                // base_url input plus its label).
+                size: DialogSize::Custom(560.0),
                 primary: "Save",
                 opened: self.settings_opened_frame,
                 frame: self.frame,
             },
             |ui| {
-                let d = &mut self.settings_draft;
-                ui.label("OPDS server");
-                Input::new("http://host:6060/api/v1/opds")
-                    .label("base_url")
-                    .width(360.0)
-                    .show(ui, &mut d.opds.base_url);
-                ui.horizontal(|ui| {
-                    Input::new("username")
-                        .label("username")
-                        .width(170.0)
-                        .show(ui, &mut d.opds.username);
-                    Input::new("password")
-                        .label("password")
-                        .password(true)
-                        .width(170.0)
-                        .show(ui, &mut d.opds.password);
-                });
-                ui.add_space(10.0);
-                ui.label("Crosspoint device");
-                ui.horizontal(|ui| {
-                    Input::new("manual_host")
-                        .label("manual_host (discovery fallback)")
-                        .width(210.0)
-                        .show(ui, &mut d.device.manual_host);
-                    Input::new("/Books")
-                        .label("upload_dir")
-                        .width(110.0)
-                        .show(ui, &mut d.device.upload_dir);
-                });
-                ui.add_space(10.0);
-                ui.label("Paths");
-                Input::new("$HOME/.cache/xtesync")
-                    .label("staging_dir")
-                    .width(360.0)
-                    .show(ui, &mut d.paths.staging_dir);
-                ui.add_space(10.0);
-                ui.label("Theme");
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(d.gui.theme == "dark", "dark").clicked() {
-                        d.gui.theme = "dark".to_string();
-                    }
-                    if ui
-                        .selectable_label(d.gui.theme == "light", "light")
-                        .clicked()
-                    {
-                        d.gui.theme = "light".to_string();
-                    }
-                });
-                ui.add_space(10.0);
-                ui.label("Book cover thumbnail height (px, 30-1000)");
-                Input::new("250")
-                    .label("cover_size")
-                    .width(110.0)
-                    .show(ui, &mut self.cover_size_text);
+                // The full form is taller than the dialog card on a short window;
+                // the form scrolls inside the card, and the footer's 40 px are
+                // reserved so Save/Cancel stay visible.
+                let max_h = (ui.available_height() - 40.0).max(0.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height(max_h)
+                    .show(ui, |ui| {
+                        let d = &mut self.settings_draft;
+                        ui.horizontal(|ui| {
+                            ui.label("OPDS server");
+                            ui.label("base_url");
+                            Input::new("http://host:6060/api/v1/opds")
+                                .width(360.0)
+                                .show(ui, &mut d.opds.base_url);
+                        });
+                        ui.horizontal(|ui| {
+                            Input::new("username")
+                                .label("username")
+                                .width(170.0)
+                                .show(ui, &mut d.opds.username);
+                            Input::new("password")
+                                .label("password")
+                                .password(true)
+                                .width(170.0)
+                                .show(ui, &mut d.opds.password);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Crosspoint device");
+                            ui.label("manual_host (discovery fallback)");
+                            Input::new("manual_host")
+                                .width(210.0)
+                                .show(ui, &mut d.device.manual_host);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("upload_dir");
+                            Input::new("/Books")
+                                .width(110.0)
+                                .show(ui, &mut d.device.upload_dir);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Paths");
+                            ui.label("staging_dir");
+                            Input::new("$HOME/.cache/xtesync")
+                                .width(360.0)
+                                .show(ui, &mut d.paths.staging_dir);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Theme");
+                            if ui.selectable_label(d.gui.theme == "dark", "dark").clicked() {
+                                d.gui.theme = "dark".to_string();
+                            }
+                            if ui
+                                .selectable_label(d.gui.theme == "light", "light")
+                                .clicked()
+                            {
+                                d.gui.theme = "light".to_string();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Book cover thumbnail height (px, 30-1000)");
+                            Input::new("250")
+                                .label("cover_size")
+                                .width(110.0)
+                                .show(ui, &mut self.cover_size_text);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Optimization");
+                            ui.label("target display");
+                            if ui
+                                .selectable_label(d.optimize.device == "x4", "X4 (480x800)")
+                                .clicked()
+                            {
+                                d.optimize.device = "x4".to_string();
+                            }
+                            if ui
+                                .selectable_label(d.optimize.device == "x3", "X3 (528x792)")
+                                .clicked()
+                            {
+                                d.optimize.device = "x3".to_string();
+                            }
+                        });
+                        ui.checkbox(&mut d.optimize.images, "convert images to baseline JPEG");
+                        ui.checkbox(&mut d.optimize.grayscale, "grayscale");
+                        ui.checkbox(&mut d.optimize.dither, "Floyd-Steinberg dithering");
+                        ui.checkbox(&mut d.optimize.quantize, "4-level e-ink palette");
+                        ui.checkbox(&mut d.optimize.contrast, "contrast boost (1.5x)");
+                        ui.checkbox(
+                            &mut d.optimize.light_novel,
+                            "Light Novel mode (rotate/split)",
+                        );
+                        ui.checkbox(&mut d.optimize.strip_attrs, "strip decorative attributes");
+                        ui.checkbox(&mut d.optimize.unused_css, "remove unused CSS rules");
+                        ui.checkbox(&mut d.optimize.fonts, "remove embedded fonts");
+                        ui.checkbox(
+                            &mut d.optimize.whitespace,
+                            "clean empty paragraphs + page breaks",
+                        );
+                        ui.checkbox(&mut d.optimize.text_cleanup, "text cleanup");
+                        ui.checkbox(&mut d.optimize.normalize_quotes, "normalize smart quotes");
+                        ui.checkbox(&mut d.optimize.generate_cover, "generate missing cover");
+                        ui.checkbox(&mut d.optimize.svg_cover, "fix SVG cover wrappers");
+                        ui.checkbox(&mut d.optimize.clean_metadata, "strip store metadata");
+                        ui.checkbox(&mut d.optimize.fix_toc, "repair / regenerate TOC");
+                    });
                 ModalAction::Stay
             },
         );
@@ -109,6 +160,87 @@ impl App {
             self.settings_draft = self.cfg.clone();
             self.cover_size_text = self.cfg.cover_size().to_string();
             self.settings_open = false;
+        }
+    }
+
+    /// Conversion progress popup: the step the worker reported last, a progress bar
+    /// for the whole batch, and `Cancel conversion`. Cancel sends
+    /// `Cmd::CancelConvert`; the book in flight finishes, the batch stops, and the
+    /// `Ev::Converted` that closes the popup opens the summary. The pipeline never
+    /// runs on the GUI thread: the worker converts on a blocking thread and the UI
+    /// only drains the events.
+    pub(crate) fn render_convert_progress(&mut self, ctx: &Context) {
+        if !self.convert_active {
+            return;
+        }
+        let out = modal(
+            ctx,
+            ModalSpec {
+                id: "convert_progress_modal",
+                title: "Converting".to_string(),
+                size: DialogSize::Custom(460.0),
+                primary: "Cancel conversion",
+                opened: self.convert_opened,
+                frame: self.frame,
+            },
+            |ui| {
+                ui.label(self.convert_text.clone());
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new(self.convert_fraction)
+                        .text(format!("{:.0}%", self.convert_fraction * 100.0)),
+                );
+                ModalAction::Stay
+            },
+        );
+        if matches!(out.action, ModalAction::Save) {
+            self.send(Cmd::CancelConvert);
+        }
+    }
+
+    /// Conversion summary modal: one block per book — what the pipeline changed,
+    /// per the epubkit report counts, plus the size change. The report list is a
+    /// scroll area clamped to the window's client height (minus the header/footer
+    /// allowance), so with a long batch the `Close` button stays on screen.
+    /// `Close` (the primary button), Escape, or a backdrop click dismisses it.
+    pub(crate) fn render_summary(&mut self, ctx: &Context) {
+        if !self.summary_open {
+            return;
+        }
+        let out = modal(
+            ctx,
+            ModalSpec {
+                id: "summary_modal",
+                title: "Conversion summary".to_string(),
+                size: DialogSize::Custom(560.0),
+                primary: "Close",
+                opened: self.frame,
+                frame: self.frame,
+            },
+            |ui| {
+                // The report list scrolls inside the clamped card; the footer's
+                // 40 px are reserved, so `Close` is always on screen.
+                let max_h = (ui.available_height() - 40.0).max(0.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height(max_h)
+                    .show(ui, |ui| {
+                        for (name, r) in &self.summary {
+                            let stem = name.strip_suffix(".epub").unwrap_or(name);
+                            ui.label(format!("{name} -> {stem} optimized.epub"));
+                            if !r.success {
+                                ui.label(format!("failed: {}", r.error));
+                            } else {
+                                ui.label(r.summary());
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+                ModalAction::Stay
+            },
+        );
+        if matches!(out.action, ModalAction::Save | ModalAction::Cancel) || out.close {
+            self.summary_open = false;
         }
     }
 
