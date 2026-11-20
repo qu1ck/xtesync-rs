@@ -213,22 +213,90 @@ fn contrast_boost(img: &mut Gray8, factor: f32) {
 
 fn encode_jpeg(img: &Img, quality: u8) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    {
-        let enc = JpegEncoder::new_with_quality(&mut buf, quality);
-        match img {
-            Img::L(g) => {
-                let (w, h) = g.dimensions();
-                enc.write_image(g.as_raw(), w, h, ExtendedColorType::L8)
-                    .context("encoding L8 jpeg")?;
-            }
-            Img::Rgb(r) => {
-                let (w, h) = r.dimensions();
-                enc.write_image(r.as_raw(), w, h, ExtendedColorType::Rgb8)
-                    .context("encoding rgb jpeg")?;
-            }
+    match img {
+        Img::L(g) => {
+            let enc = JpegEncoder::new_with_quality(&mut buf, quality);
+            let (w, h) = g.dimensions();
+            enc.write_image(g.as_raw(), w, h, ExtendedColorType::L8)
+                .context("encoding L8 jpeg")?;
+        }
+        Img::Rgb(r) => {
+            // epubkit saves color JPEGs with subsampling=0 (4:4:4); the image
+            // crate encoder is fixed at 4:2:2, which blurs chroma edges.
+            let mut enc = jpeg_encoder::Encoder::new(&mut buf, quality);
+            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+            let (w, h) = r.dimensions();
+            enc.encode(r.as_raw(), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                .context("encoding rgb jpeg")?;
+            // jpeg_encoder writes component IDs 0,1,2; baseline JFIF requires
+            // 1,2,3 (libjpeg decodes, strict firmware parsers may not).
+            fix_component_ids(&mut buf);
         }
     }
     Ok(buf)
+}
+
+/// Renumber component IDs 0,1,2 → 1,2,3 in the SOF0, DHT, and SOS segments.
+/// Walks markers segment by segment; entropy-coded data contains only 0xFF00
+/// fill, which the walk skips.
+fn fix_component_ids(buf: &mut [u8]) {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = buf[i + 1];
+        if m == 0x00 || m == 0xD8 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        if m == 0xD9 {
+            return;
+        }
+        if i + 4 > buf.len() {
+            return;
+        }
+        let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]) as usize;
+        let payload = i + 4;
+        let end = payload + len - 2;
+        if end > buf.len() {
+            return;
+        }
+        match m {
+            0xC0 => {
+                let n = buf[payload + 5] as usize;
+                let mut p = payload + 6;
+                for _ in 0..n {
+                    if p < end {
+                        buf[p] += 1;
+                    }
+                    p += 3;
+                }
+            }
+            0xC4 => {
+                if payload < end {
+                    buf[payload] = (buf[payload] & 0xF0) | ((buf[payload] & 0xF) + 1);
+                }
+            }
+            0xDA => {
+                let ns = buf[payload] as usize;
+                let mut p = payload + 1;
+                for _ in 0..ns {
+                    if p + 1 < end {
+                        buf[p] += 1;
+                        // Td = (dc_table << 4) | ac_table references the DHT
+                        // ids, so its nibbles get renumbered too
+                        let td = buf[p + 1];
+                        buf[p + 1] = ((td >> 4) + 1) << 4 | ((td & 0xF) + 1);
+                    }
+                    p += 2;
+                }
+            }
+            _ => {}
+        }
+        i = end;
+    }
 }
 
 /// PIL `_handle_transparency`: composite alpha onto white.
@@ -410,17 +478,22 @@ fn trim_float(f: f32) -> String {
     }
 }
 
+/// PIL `ImageEnhance.Contrast.enhance(factor)` on an RGB image: every channel
+/// blends toward one shared scalar, the rounded luminance mean
+/// (`int(Stat(convert('L')).mean + 0.5)`). Centering per-channel on the L mean
+/// is what stretches channel means apart and gains saturation; boosting each
+/// channel toward its own mean leaves color separation frozen (washed-out).
 fn contrast_boost_rgb(r: &mut Rgb8, factor: f32) {
     let (w, h) = r.dimensions();
-    let total = (w * h) as f32;
-    let mean = [
-        r.pixels().map(|p| p[0] as f32).sum::<f32>() / total,
-        r.pixels().map(|p| p[1] as f32).sum::<f32>() / total,
-        r.pixels().map(|p| p[2] as f32).sum::<f32>() / total,
-    ];
+    let total = (w * h) as f64;
+    let mut sum: u64 = 0;
+    for p in r.pixels() {
+        sum += (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) as u8 as u64;
+    }
+    let mean = (sum as f64 / total + 0.5) as f32;
     for px in r.pixels_mut() {
         for c in 0..3 {
-            let v = mean[c] + (px[c] as f32 - mean[c]) * factor;
+            let v = mean + (px[c] as f32 - mean) * factor;
             px[c] = v.round().clamp(0.0, 255.0) as u8;
         }
     }

@@ -31,6 +31,7 @@ zip = { version = "8.0", default-features = false, features = ["deflate"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.8"
+jpeg-encoder = "0.7.1"
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3.27.0"
