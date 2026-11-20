@@ -625,7 +625,9 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
     app.settings_draft.device.upload_dir = "/FromGui".to_string();
 
     let ctx = egui::Context::default();
-    let out = render(&ctx, &mut app, 2);
+    // The card sizes to its content over the first frames; settle it before the click so
+    // the pointer lands on the footer.
+    let out = render(&ctx, &mut app, 4);
     let pos = text_center(&out, "Save").expect("Save button painted");
     click(&ctx, &mut app, pos);
 

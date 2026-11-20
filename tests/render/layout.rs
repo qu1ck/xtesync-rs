@@ -13,7 +13,8 @@ fn exiting_writes_the_config_even_without_a_worker() {
     app.settings_open = true;
     app.settings_draft.opds.base_url = "http://cfg.local/opds".to_string();
     let ctx = egui::Context::default();
-    let out = render(&ctx, &mut app, 2);
+    // Settle the content-sized card before clicking the footer.
+    let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,

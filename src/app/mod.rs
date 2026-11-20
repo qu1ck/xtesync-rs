@@ -34,6 +34,16 @@ pub use crate::app::messages::{Cmd, Crumb, Ev, StagedFile};
 pub use crate::app::paging::{page_in_url, page_link};
 pub use crate::app::worker::{WorkerState, worker};
 
+/// The Settings modal's tab: connection, paths and look on `General`, every
+/// conversion knob on `Conversion`. The tab is UI state, not config, so it resets to
+/// `General` when the modal opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Conversion,
+}
+
 /// The side panels' ids, default widths, and the drag limits of their separators.
 /// The widths live in the config file (`gui.staging_width`, `gui.device_width`)
 /// and are written when the app exits.
@@ -66,6 +76,8 @@ pub struct App {
     /// Draft copy edited inside the Settings modal.
     pub settings_draft: Config,
     pub settings_open: bool,
+    /// Which Settings tab is showing; reset to `General` when the modal opens.
+    pub settings_tab: SettingsTab,
     /// Frame counter, bumped in `render`; the opening frame is recorded on
     /// `settings_opened_frame` so the backdrop/Escape check ignores it.
     pub frame: usize,
@@ -165,6 +177,7 @@ impl App {
             cover_size_text: cfg.cover_size().to_string(),
             settings_draft: cfg,
             settings_open: false,
+            settings_tab: SettingsTab::General,
             settings_opened_frame: 0,
             new_folder_open: false,
             new_folder_name: String::new(),
@@ -456,6 +469,7 @@ impl App {
                     self.settings_draft = self.cfg.clone();
                     self.cover_size_text = self.cfg.cover_size().to_string();
                     self.settings_open = true;
+                    self.settings_tab = SettingsTab::General;
                     self.settings_opened_frame = self.frame;
                 }
             });

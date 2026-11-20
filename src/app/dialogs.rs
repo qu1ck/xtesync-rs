@@ -4,14 +4,17 @@
 use armas::prelude::*;
 use egui::Context;
 
-use crate::app::{App, Cmd};
+use crate::app::{App, Cmd, SettingsTab};
 use crate::ui::{ModalAction, ModalSpec, modal};
 
 impl App {
-    /// Settings modal: edits a draft copy of the config. Save applies it locally, sends
-    /// `Cmd::ApplyConfig` (worker saves the file and rebuilds the OPDS client), then reloads
-    /// the catalog and re-probes the device. Cancel discards the draft; Escape/backdrop click
-    /// closes without saving.
+    /// Settings modal: edits a draft copy of the config. The form is split into two tabs —
+    /// `General` (OPDS server, device, paths, theme, cover size) and `Conversion` (the target
+    /// display and every pipeline toggle, in two columns) — and the tab is chosen by the
+    /// header labels. Save applies the whole draft (both tabs edit the same draft, so an
+    /// unvisited tab keeps its values), sends `Cmd::ApplyConfig` (worker saves the file and
+    /// rebuilds the OPDS client), then reloads the catalog and re-probes the device. Cancel
+    /// discards the draft; Escape/backdrop click closes without saving.
     pub(crate) fn render_settings(&mut self, ctx: &Context) {
         if !self.settings_open {
             return;
@@ -28,115 +31,174 @@ impl App {
                 opened: self.settings_opened_frame,
                 frame: self.frame,
             },
-            |ui| {
-                // The full form is taller than the dialog card on a short window;
-                // the form scrolls inside the card, and the footer's 40 px are
-                // reserved so Save/Cancel stay visible.
-                let max_h = (ui.available_height() - 40.0).max(0.0);
-                egui::ScrollArea::vertical()
+            |ui, max_h| {
+                // Two tabs: the connection, path, and look settings on General, every
+                // conversion knob on Conversion. `selectable_label` is the same hit
+                // target the form's own presets use.
+                let tabs = ui
+                    .horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.settings_tab == SettingsTab::General, "General")
+                            .clicked()
+                        {
+                            self.settings_tab = SettingsTab::General;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.settings_tab == SettingsTab::Conversion,
+                                "Conversion",
+                            )
+                            .clicked()
+                        {
+                            self.settings_tab = SettingsTab::Conversion;
+                        }
+                    })
+                    .response
+                    .rect
+                    .height();
+                ui.add_space(8.0);
+                // Read once so the draft borrow below does not fight the tab field.
+                let tab = self.settings_tab;
+                // `max_h` is the card's height budget: the form scrolls inside the card,
+                // and the footer's row stays visible below it.
+                let form = egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
                     .max_height(max_h)
                     .show(ui, |ui| {
                         let d = &mut self.settings_draft;
-                        ui.horizontal(|ui| {
-                            ui.label("OPDS server");
-                            ui.label("base_url");
-                            Input::new("http://host:6060/api/v1/opds")
-                                .width(360.0)
-                                .show(ui, &mut d.opds.base_url);
-                        });
-                        ui.horizontal(|ui| {
-                            Input::new("username")
-                                .label("username")
-                                .width(170.0)
-                                .show(ui, &mut d.opds.username);
-                            Input::new("password")
-                                .label("password")
-                                .password(true)
-                                .width(170.0)
-                                .show(ui, &mut d.opds.password);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Crosspoint device");
-                            ui.label(
+                        match tab {
+                            SettingsTab::General => {
+                                ui.horizontal(|ui| {
+                                    ui.label("OPDS server");
+                                    ui.label("base_url");
+                                    Input::new("http://host:6060/api/v1/opds")
+                                        .width(360.0)
+                                        .show(ui, &mut d.opds.base_url);
+                                });
+                                ui.horizontal(|ui| {
+                                    Input::new("username")
+                                        .label("username")
+                                        .width(170.0)
+                                        .show(ui, &mut d.opds.username);
+                                    Input::new("password")
+                                        .label("password")
+                                        .password(true)
+                                        .width(170.0)
+                                        .show(ui, &mut d.opds.password);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Crosspoint device");
+                                    ui.label(
                                 "manual_host (discovery fallback; device web server is on port 80)",
                             );
-                            Input::new("manual_host")
-                                .width(210.0)
-                                .show(ui, &mut d.device.manual_host);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("upload_dir");
-                            Input::new("/Books")
-                                .width(110.0)
-                                .show(ui, &mut d.device.upload_dir);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Paths");
-                            ui.label("staging_dir");
-                            Input::new("$HOME/.cache/xtesync")
-                                .width(360.0)
-                                .show(ui, &mut d.paths.staging_dir);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Theme");
-                            if ui.selectable_label(d.gui.theme == "dark", "dark").clicked() {
-                                d.gui.theme = "dark".to_string();
+                                    Input::new("manual_host")
+                                        .width(210.0)
+                                        .show(ui, &mut d.device.manual_host);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("upload_dir");
+                                    Input::new("/Books")
+                                        .width(110.0)
+                                        .show(ui, &mut d.device.upload_dir);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Paths");
+                                    ui.label("staging_dir");
+                                    Input::new("$HOME/.cache/xtesync")
+                                        .width(360.0)
+                                        .show(ui, &mut d.paths.staging_dir);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Theme");
+                                    if ui.selectable_label(d.gui.theme == "dark", "dark").clicked()
+                                    {
+                                        d.gui.theme = "dark".to_string();
+                                    }
+                                    if ui
+                                        .selectable_label(d.gui.theme == "light", "light")
+                                        .clicked()
+                                    {
+                                        d.gui.theme = "light".to_string();
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Book cover thumbnail height (px, 30-1000)");
+                                    Input::new("250")
+                                        .label("cover_size")
+                                        .width(110.0)
+                                        .show(ui, &mut self.cover_size_text);
+                                });
                             }
-                            if ui
-                                .selectable_label(d.gui.theme == "light", "light")
-                                .clicked()
-                            {
-                                d.gui.theme = "light".to_string();
+                            SettingsTab::Conversion => {
+                                ui.horizontal(|ui| {
+                                    ui.label("target display");
+                                    if ui
+                                        .selectable_label(d.optimize.device == "x4", "X4 (480x800)")
+                                        .clicked()
+                                    {
+                                        d.optimize.device = "x4".to_string();
+                                    }
+                                    if ui
+                                        .selectable_label(d.optimize.device == "x3", "X3 (528x792)")
+                                        .clicked()
+                                    {
+                                        d.optimize.device = "x3".to_string();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                // Sixteen toggles in two columns, so every label starts on the
+                                // same x: image steps on the left, text and structure on the
+                                // right.
+                                ui.columns(2, |cols| {
+                                    let (left, right) = cols.split_at_mut(1);
+                                    left[0].label("image pipeline");
+                                    for (on, label) in [
+                                        (&mut d.optimize.images, "convert images to baseline JPEG"),
+                                        (&mut d.optimize.grayscale, "grayscale"),
+                                        (&mut d.optimize.dither, "Floyd-Steinberg dithering"),
+                                        (&mut d.optimize.quantize, "4-level e-ink palette"),
+                                        (&mut d.optimize.contrast, "contrast boost (1.5x)"),
+                                        (
+                                            &mut d.optimize.light_novel,
+                                            "Light Novel mode (rotate/split)",
+                                        ),
+                                        (&mut d.optimize.generate_cover, "generate missing cover"),
+                                        (&mut d.optimize.svg_cover, "fix SVG cover wrappers"),
+                                    ] {
+                                        left[0].checkbox(on, label);
+                                    }
+                                    right[0].label("text & structure");
+                                    for (on, label) in [
+                                        (
+                                            &mut d.optimize.strip_attrs,
+                                            "strip decorative attributes",
+                                        ),
+                                        (&mut d.optimize.unused_css, "remove unused CSS rules"),
+                                        (&mut d.optimize.fonts, "remove embedded fonts"),
+                                        (
+                                            &mut d.optimize.whitespace,
+                                            "clean empty paragraphs + page breaks",
+                                        ),
+                                        (&mut d.optimize.text_cleanup, "text cleanup"),
+                                        (
+                                            &mut d.optimize.normalize_quotes,
+                                            "normalize smart quotes",
+                                        ),
+                                        (&mut d.optimize.clean_metadata, "strip store metadata"),
+                                        (&mut d.optimize.fix_toc, "repair / regenerate TOC"),
+                                    ] {
+                                        right[0].checkbox(on, label);
+                                    }
+                                });
                             }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Book cover thumbnail height (px, 30-1000)");
-                            Input::new("250")
-                                .label("cover_size")
-                                .width(110.0)
-                                .show(ui, &mut self.cover_size_text);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Optimization");
-                            ui.label("target display");
-                            if ui
-                                .selectable_label(d.optimize.device == "x4", "X4 (480x800)")
-                                .clicked()
-                            {
-                                d.optimize.device = "x4".to_string();
-                            }
-                            if ui
-                                .selectable_label(d.optimize.device == "x3", "X3 (528x792)")
-                                .clicked()
-                            {
-                                d.optimize.device = "x3".to_string();
-                            }
-                        });
-                        ui.checkbox(&mut d.optimize.images, "convert images to baseline JPEG");
-                        ui.checkbox(&mut d.optimize.grayscale, "grayscale");
-                        ui.checkbox(&mut d.optimize.dither, "Floyd-Steinberg dithering");
-                        ui.checkbox(&mut d.optimize.quantize, "4-level e-ink palette");
-                        ui.checkbox(&mut d.optimize.contrast, "contrast boost (1.5x)");
-                        ui.checkbox(
-                            &mut d.optimize.light_novel,
-                            "Light Novel mode (rotate/split)",
-                        );
-                        ui.checkbox(&mut d.optimize.strip_attrs, "strip decorative attributes");
-                        ui.checkbox(&mut d.optimize.unused_css, "remove unused CSS rules");
-                        ui.checkbox(&mut d.optimize.fonts, "remove embedded fonts");
-                        ui.checkbox(
-                            &mut d.optimize.whitespace,
-                            "clean empty paragraphs + page breaks",
-                        );
-                        ui.checkbox(&mut d.optimize.text_cleanup, "text cleanup");
-                        ui.checkbox(&mut d.optimize.normalize_quotes, "normalize smart quotes");
-                        ui.checkbox(&mut d.optimize.generate_cover, "generate missing cover");
-                        ui.checkbox(&mut d.optimize.svg_cover, "fix SVG cover wrappers");
-                        ui.checkbox(&mut d.optimize.clean_metadata, "strip store metadata");
-                        ui.checkbox(&mut d.optimize.fix_toc, "repair / regenerate TOC");
+                        }
+                        // The height the form used, not the height the scroll area
+                        // was given: the card sizes to the content.
+                        ui.cursor().min.y - ui.max_rect().min.y
                     });
-                ModalAction::Stay
+                // The card sizes to the form: the tab strip, the 8 px gap, and the
+                // form's used height.
+                (ModalAction::Stay, tabs + 8.0 + form.inner)
             },
         );
         if matches!(out.action, ModalAction::Save) {
@@ -185,14 +247,20 @@ impl App {
                 opened: self.convert_opened,
                 frame: self.frame,
             },
-            |ui| {
-                ui.label(self.convert_text.clone());
-                ui.add_space(6.0);
-                ui.add(
-                    egui::ProgressBar::new(self.convert_fraction)
-                        .text(format!("{:.0}%", self.convert_fraction * 100.0)),
-                );
-                ModalAction::Stay
+            |ui, _| {
+                let step = ui
+                    .vertical(|ui| {
+                        ui.label(self.convert_text.clone());
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::ProgressBar::new(self.convert_fraction)
+                                .text(format!("{:.0}%", self.convert_fraction * 100.0)),
+                        );
+                    })
+                    .response
+                    .rect
+                    .height();
+                (ModalAction::Stay, step)
             },
         );
         if matches!(out.action, ModalAction::Save) {
@@ -219,11 +287,10 @@ impl App {
                 opened: self.frame,
                 frame: self.frame,
             },
-            |ui| {
-                // The report list scrolls inside the clamped card; the footer's
-                // 40 px are reserved, so `Close` is always on screen.
-                let max_h = (ui.available_height() - 40.0).max(0.0);
-                egui::ScrollArea::vertical()
+            |ui, max_h| {
+                // The report list scrolls inside the card's height budget, so `Close` is
+                // always on screen.
+                let list = egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
                     .max_height(max_h)
                     .show(ui, |ui| {
@@ -237,8 +304,11 @@ impl App {
                             }
                             ui.add_space(4.0);
                         }
+                        // The height the list used, not the height allocated to it.
+                        ui.cursor().min.y - ui.max_rect().min.y
                     });
-                ModalAction::Stay
+                // The card sizes to the report list, clamped by the budget.
+                (ModalAction::Stay, list.inner)
             },
         );
         if matches!(out.action, ModalAction::Save | ModalAction::Cancel) || out.close {
@@ -264,12 +334,18 @@ impl App {
                 opened: self.new_folder_opened_frame,
                 frame: self.frame,
             },
-            |ui| {
-                Input::new("folder name")
-                    .label("name")
-                    .width(220.0)
-                    .show(ui, &mut self.new_folder_name);
-                ModalAction::Stay
+            |ui, _| {
+                let prompt = ui
+                    .vertical(|ui| {
+                        Input::new("folder name")
+                            .label("name")
+                            .width(220.0)
+                            .show(ui, &mut self.new_folder_name);
+                    })
+                    .response
+                    .rect
+                    .height();
+                (ModalAction::Stay, prompt)
             },
         );
         if matches!(out.action, ModalAction::Save) {

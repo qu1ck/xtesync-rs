@@ -3,7 +3,7 @@
 
 pub use egui::{RawInput, Vec2};
 pub use tokio::sync::mpsc;
-pub use xtesync::app::{App, Cmd, Ev, StagedFile};
+pub use xtesync::app::{App, Cmd, Ev, SettingsTab, StagedFile};
 pub use xtesync::config::Config;
 pub use xtesync::device::{DeviceStatus, FileEntry};
 pub use xtesync::opds::{Entry, Link, Nav, Shelf};
@@ -211,6 +211,43 @@ pub fn painted_text(out: &egui::FullOutput) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Every painted text shape in a rendered frame, with its absolute rect and row count.
+/// `galley.rect` is layout-local, so the rect is rebuilt from the shape's `pos` plus the
+/// galley size. Reads the `FullOutput` of a `render`/`click` on one context, so a modal
+/// keeps the context it opened in (`text_rects` builds a fresh context and shows only the
+/// main window).
+pub fn text_rects_out(out: &egui::FullOutput) -> Vec<(egui::Rect, String, usize)> {
+    out.shapes
+        .iter()
+        .filter_map(|c| {
+            if let egui::epaint::Shape::Text(t) = &c.shape {
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.rect.size());
+                Some((rect, t.galley.text().to_string(), t.galley.rows.len()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The height of a modal card in a rendered frame, measured from its title label to the
+/// bottom of the footer button row, plus the 24 px padding arma paints on each side. The
+/// card's rounded frame is not a painted shape the harness can single out, so the card is
+/// bracketed by the texts that open and close it. When a label appears twice on screen
+/// (the top bar's `Settings`), the occurrence nearest the footer is the modal's. The card
+/// grows toward its height budget frame by frame, so render enough frames to settle it.
+pub fn card_height(out: &egui::FullOutput, title: &str, footer: &str) -> f32 {
+    let button = text_pos(out, footer).unwrap_or_else(|| panic!("footer button {footer} painted"));
+    let footer_center = button.0.y + button.1.y / 2.0;
+    let title_rect = text_rects_out(out)
+        .into_iter()
+        .filter(|(_, text, _)| text == title)
+        .min_by_key(|(rect, _, _)| ((rect.center().y - footer_center).abs() * 1000.0) as i32)
+        .unwrap_or_else(|| panic!("modal title {title} painted"))
+        .0;
+    footer_center + 16.0 - title_rect.min.y + 48.0
 }
 
 pub fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {

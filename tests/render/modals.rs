@@ -10,6 +10,8 @@ fn settings_modal_shows_every_config_field() {
     let text = rendered_text_frames(&mut app, 2);
     for needle in [
         "Settings",
+        "General",
+        "Conversion",
         "base_url",
         "username",
         "password",
@@ -27,6 +29,19 @@ fn settings_modal_shows_every_config_field() {
     ] {
         assert!(text.contains(needle), "modal missing {needle}:\n{text}");
     }
+    // Every conversion knob lives on the Conversion tab, so none of them paints on
+    // the General tab the modal opens with.
+    for needle in [
+        "Optimization",
+        "target display",
+        "grayscale",
+        "strip store metadata",
+    ] {
+        assert!(
+            !text.contains(needle),
+            "conversion setting painted on the General tab:\n{text}"
+        );
+    }
 }
 
 #[test]
@@ -42,7 +57,8 @@ fn clicking_save_applies_config_and_closes_the_modal() {
     app.settings_draft.opds.username = "saveduser".to_string();
 
     let ctx = egui::Context::default();
-    let out = render(&ctx, &mut app, 2);
+    // Settle the content-sized card before clicking the footer.
+    let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,
@@ -84,7 +100,8 @@ fn saving_a_cover_size_clamps_it_and_drops_cached_covers() {
     app.cover_size_text = "4000".to_string();
 
     let ctx = egui::Context::default();
-    let out = render(&ctx, &mut app, 2);
+    // Settle the content-sized card before clicking the footer.
+    let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,
@@ -119,7 +136,8 @@ fn clicking_a_field_inside_the_modal_keeps_it_open() {
     let mut app = app();
     app.settings_open = true;
     let ctx = egui::Context::default();
-    let out = render(&ctx, &mut app, 2);
+    // Settle the content-sized card, so the pointer lands on the field it paints.
+    let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,
@@ -244,13 +262,23 @@ fn folder_name_with_a_slash_is_rejected_locally() {
 }
 
 #[test]
-fn settings_modal_shows_the_optimization_panel() {
+fn conversion_tab_shows_the_pipeline_switches() {
+    let ctx = egui::Context::default();
     let mut app = app();
     app.settings_open = true;
-    let text = rendered_text_frames(&mut app, 2);
+    // The card sizes to its content over the first frames; settle it before clicking,
+    // so the pointer lands where the label is painted.
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Conversion").expect("Conversion tab painted"),
+    );
+    let text = painted_text(&render(&ctx, &mut app, 1));
     for needle in [
-        "Optimization",
         "target display",
+        "image pipeline",
+        "text & structure",
         "X4 (480x800)",
         "X3 (528x792)",
         "convert images to baseline JPEG",
@@ -270,8 +298,159 @@ fn settings_modal_shows_the_optimization_panel() {
         "strip store metadata",
         "repair / regenerate TOC",
     ] {
-        assert!(text.contains(needle), "modal missing {needle}:\n{text}");
+        assert!(
+            text.contains(needle),
+            "conversion tab missing {needle}:\n{text}"
+        );
     }
+    assert!(
+        !text.contains("base_url"),
+        "General fields stayed visible on the Conversion tab:\n{text}"
+    );
+    // The tab strip switches back.
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "General").expect("General tab painted"),
+    );
+    let text = painted_text(&render(&ctx, &mut app, 1));
+    assert!(
+        text.contains("base_url"),
+        "the General tab came back:\n{text}"
+    );
+    assert!(
+        !text.contains("grayscale"),
+        "conversion fields hidden again:\n{text}"
+    );
+}
+
+#[test]
+fn conversion_checkboxes_sit_in_two_columns() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.settings_open = true;
+    // The card sizes to its content over the first frames; settle it before clicking,
+    // so the pointer lands where the label is painted.
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Conversion").expect("Conversion tab painted"),
+    );
+    let rects = text_rects_out(&render(&ctx, &mut app, 1));
+    let left_labels = [
+        "convert images to baseline JPEG",
+        "grayscale",
+        "Floyd-Steinberg dithering",
+        "4-level e-ink palette",
+        "contrast boost (1.5x)",
+        "Light Novel mode (rotate/split)",
+        "generate missing cover",
+        "fix SVG cover wrappers",
+    ];
+    let right_labels = [
+        "strip decorative attributes",
+        "remove unused CSS rules",
+        "remove embedded fonts",
+        "clean empty paragraphs + page breaks",
+        "text cleanup",
+        "normalize smart quotes",
+        "strip store metadata",
+        "repair / regenerate TOC",
+    ];
+    let entry_of = |label: &str| {
+        rects
+            .iter()
+            .find(|(_, text, _)| text == label)
+            .unwrap_or_else(|| panic!("checkbox {label} not painted"))
+    };
+    // One x for every label in a column, the columns side by side, and no label that
+    // wrapped into extra rows inside its column.
+    let left_x = entry_of(left_labels[0]).0.min.x;
+    let right_x = entry_of(right_labels[0]).0.min.x;
+    for label in left_labels {
+        let (rect, _, rows) = entry_of(label);
+        assert_eq!(
+            rows, &1,
+            "left column label {label} wrapped into {rows} rows"
+        );
+        assert!(
+            (rect.min.x - left_x).abs() < 1.0,
+            "left column label {label} is not aligned at x {left_x}"
+        );
+    }
+    for label in right_labels {
+        let (rect, _, rows) = entry_of(label);
+        assert_eq!(
+            rows, &1,
+            "right column label {label} wrapped into {rows} rows"
+        );
+        assert!(
+            (rect.min.x - right_x).abs() < 1.0,
+            "right column label {label} is not aligned at x {right_x}"
+        );
+    }
+    assert!(
+        right_x - left_x > 100.0,
+        "the checkbox columns are not side by side: left x {left_x}, right x {right_x}"
+    );
+    // Each column stacks its own rows top to bottom.
+    for pair in left_labels.windows(2) {
+        assert!(
+            entry_of(pair[1]).0.min.y > entry_of(pair[0]).0.min.y,
+            "left column rows out of order: {} above {}",
+            pair[1],
+            pair[0]
+        );
+    }
+    for pair in right_labels.windows(2) {
+        assert!(
+            entry_of(pair[1]).0.min.y > entry_of(pair[0]).0.min.y,
+            "right column rows out of order: {} above {}",
+            pair[1],
+            pair[0]
+        );
+    }
+}
+
+#[test]
+fn opening_settings_resets_to_the_general_tab() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    let out = render(&ctx, &mut app, 1);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Settings").expect("Settings button painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Conversion").expect("Conversion tab painted"),
+    );
+    render(&ctx, &mut app, 1);
+    click(&ctx, &mut app, egui::pos2(5.0, 700.0));
+    assert!(!app.settings_open, "the backdrop closed the modal");
+    let out = render(&ctx, &mut app, 1);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Settings").expect("Settings button painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    assert_eq!(
+        app.settings_tab,
+        SettingsTab::General,
+        "the reopened modal starts on General"
+    );
+    let text = painted_text(&out);
+    assert!(text.contains("base_url"), "General body painted:\n{text}");
+    assert!(
+        !text.contains("grayscale"),
+        "conversion fields are not on the reopened General tab:\n{text}"
+    );
 }
 
 #[test]
@@ -284,9 +463,18 @@ fn toggles_and_presets_apply_on_save() {
     unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
     drain_startup(&mut rx);
     app.settings_open = true;
+    // A General-tab edit, to check the tab switch keeps the whole draft.
+    app.settings_draft.opds.base_url = "http://both.tabs/opds".to_string();
 
     let ctx = egui::Context::default();
-    let out = render(&ctx, &mut app, 2);
+    // The card sizes to its content over the first frames; settle it before each click.
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Conversion").expect("Conversion tab painted"),
+    );
+    let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,
@@ -297,7 +485,7 @@ fn toggles_and_presets_apply_on_save() {
         &mut app,
         text_center(&out, "grayscale").expect("grayscale checkbox painted"),
     );
-    let out = render(&ctx, &mut app, 1);
+    let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,
@@ -313,8 +501,18 @@ fn toggles_and_presets_apply_on_save() {
         "unchecking grayscale applies on Save"
     );
     assert!(app.cfg.optimize.images, "untouched toggles stay on");
+    assert_eq!(
+        app.cfg.opds.base_url, "http://both.tabs/opds",
+        "the General tab's draft survives the tab switch"
+    );
     match rx.try_recv() {
-        Ok(Cmd::ApplyConfig(c)) => assert_eq!(c.optimize.device, "x3", "worker gets the preset"),
+        Ok(Cmd::ApplyConfig(c)) => {
+            assert_eq!(c.optimize.device, "x3", "worker gets the preset");
+            assert_eq!(
+                c.opds.base_url, "http://both.tabs/opds",
+                "worker gets the base_url"
+            );
+        }
         other => panic!("expected ApplyConfig, got {other:?}"),
     }
 }
@@ -476,10 +674,11 @@ fn convert_button_opens_the_progress_popup() {
 
 #[test]
 fn summary_modal_clamps_to_the_window_so_close_stays_reachable() {
-    let mut app = app();
+    let ctx = egui::Context::default();
+    let mut app_a = app();
     // A long batch: 30 books, each with a multi-line summary; the unclamped body
-    // would be far taller than the 1150x1080 test window.
-    app.summary = (1..=30)
+    // would be far taller than the window.
+    app_a.summary = (1..=30)
         .map(|i| {
             let report = xtesync::epub::BookReport {
                 success: true,
@@ -501,20 +700,87 @@ fn summary_modal_clamps_to_the_window_so_close_stays_reachable() {
             (format!("B{i}.epub"), report)
         })
         .collect();
-    app.summary_open = true;
-    let rects = text_rects(&mut app, 2);
-    let close = rects
-        .iter()
-        .find(|(_, t, _)| t == "Close")
-        .expect("Close button painted");
+    app_a.summary_open = true;
+    // The card grows toward its height budget frame by frame; 20 frames settle it.
+    let out = render(&ctx, &mut app_a, 20);
+    let client = ctx.input(|i| i.content_rect());
+    let card = card_height(&out, "Conversion summary", "Close");
     assert!(
-        close.0.max.y <= 1080.0,
+        card <= client.height() + 1.0,
+        "the card must not exceed the client height: card {card}, client {}",
+        client.height()
+    );
+    assert!(
+        card >= client.height() - 20.0,
+        "a 30-book list should use the whole client height: card {card}, client {}",
+        client.height()
+    );
+    let close = text_pos(&out, "Close").expect("Close button painted");
+    assert!(
+        close.0.y + close.1.y / 2.0 + 16.0 <= client.max.y,
         "Close must stay inside the window: y {}",
-        close.0.max.y
+        close.0.y
     );
     // The visible head of the list is painted, the far end scrolls.
+    let text = painted_text(&out);
+    assert!(text.contains("B1.epub"), "the first book is visible");
     assert!(
-        rects.iter().any(|(_, t, _)| t.contains("B1.epub")),
-        "the first book is visible"
+        !text.contains("B30.epub"),
+        "the tail of the batch stays below the scroll"
+    );
+}
+
+#[test]
+fn modal_cards_size_to_their_content() {
+    let ctx = egui::Context::default();
+    let mut app_a = app();
+    app_a.settings_open = true;
+    let out = render(&ctx, &mut app_a, 20);
+    let client = ctx.input(|i| i.content_rect());
+    let card = card_height(&out, "Settings", "Save");
+    assert!(
+        card < client.height() - 300.0,
+        "the General tab is seven rows of fields, not a full-height card: card {card}, client {}",
+        client.height()
+    );
+
+    // The Conversion tab is a preset row plus eight checkbox rows.
+    let out = render(&ctx, &mut app_a, 1);
+    click(
+        &ctx,
+        &mut app_a,
+        text_center(&out, "Conversion").expect("Conversion tab painted"),
+    );
+    let out = render(&ctx, &mut app_a, 20);
+    let card = card_height(&out, "Settings", "Save");
+    assert!(
+        card < client.height() - 300.0,
+        "the Conversion tab is two columns of eight toggles, not a full-height card: card {card}, client {}",
+        client.height()
+    );
+
+    // The conversion progress popup is one line above a bar.
+    let ctx_b = egui::Context::default();
+    let mut app_b = app();
+    app_b.convert_active = true;
+    app_b.convert_text = "Book 1/2 [A], step 7/20: images: 2/3 converted".to_string();
+    app_b.convert_fraction = 0.35;
+    let out_b = render(&ctx_b, &mut app_b, 20);
+    let card_b = card_height(&out_b, "Converting", "Cancel conversion");
+    assert!(
+        card_b < 250.0,
+        "the progress popup must size to its single step line: card {card_b}"
+    );
+
+    // The new-folder prompt is one input row.
+    let ctx_c = egui::Context::default();
+    let mut app_c = app();
+    app_c.new_folder_parent = "/Books".to_string();
+    app_c.new_folder_open = true;
+    let out_c = render(&ctx_c, &mut app_c, 20);
+    let card_c = card_height(&out_c, "New folder in /Books", "Create");
+    assert!(
+        card_c < 250.0,
+        "the folder prompt must size to its one input row: card {card_c}"
     );
 }
