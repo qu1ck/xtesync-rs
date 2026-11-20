@@ -499,8 +499,68 @@ fn contrast_boost_rgb(r: &mut Rgb8, factor: f32) {
     }
 }
 
-/// Generate a device-sized cover from title/author using egui's embedded Hack
-/// font (no system fonts in the sandbox), quantized to the device levels.
+/// Draw the cover layout on a fresh grayscale canvas: cross-hatch frame at the
+/// edges, book title centered in the top half, author centered in the bottom
+/// half, using egui's embedded Hack font (no system fonts in the sandbox).
+/// `levels` dithers the finished image to the device palette.
+pub fn generate_cover_gray(
+    title: &str,
+    author: &str,
+    w: u32,
+    h: u32,
+    levels: Option<&[u8]>,
+) -> Gray8 {
+    let mut img = Gray8::from_pixel(w, h, Luma([255]));
+    draw_frame(&mut img, w, h);
+
+    let font_data = FontDefinitions::default().font_data["Hack"].font.clone();
+    let font = FontArc::try_from_vec(font_data.as_ref().to_vec()).expect("embedded Hack font");
+
+    // Text margin inside the frame; the title occupies the top half, the author
+    // the bottom half, split at h/2.
+    let inset = 38.0f32;
+    let half = h / 2;
+    let max_w = w as f32 - 2.0 * inset;
+
+    // Title block: vertically centered between the inner frame edge and h/2.
+    let t_size = fit_size(&font, title, max_w, half as f32 - inset, 44.0, 12.0);
+    let t_lines = wrap(&font, title, t_size, max_w);
+    let t_block = t_lines.len() as f32 * (t_size + 10.0) - 10.0;
+    let mut y = inset + ((half as f32 - inset - t_block) / 2.0).max(0.0);
+    for line in &t_lines {
+        let x = (w as f32 - measure(&font, line, t_size)) / 2.0;
+        draw_line(&mut img, &font, line, t_size, x, y + t_size, 0);
+        y += t_size + 10.0;
+    }
+
+    if !author.is_empty() {
+        // Author block: centered between h/2 and the bottom frame edge.
+        let a_top = half as f32;
+        let a_size = fit_size(
+            &font,
+            author,
+            max_w,
+            h as f32 - inset - half as f32,
+            26.0,
+            10.0,
+        );
+        let a_lines = wrap(&font, author, a_size, max_w);
+        let a_block = a_lines.len() as f32 * (a_size + 10.0) - 10.0;
+        let mut y = a_top + ((h as f32 - inset - half as f32 - a_block) / 2.0).max(0.0);
+        for line in &a_lines {
+            let x = (w as f32 - measure(&font, line, a_size)) / 2.0;
+            draw_line(&mut img, &font, line, a_size, x, y + a_size, 50);
+            y += a_size + 10.0;
+        }
+    }
+
+    if let Some(levels) = levels {
+        floyd_steinberg_to_levels(&mut img, levels);
+    }
+    img
+}
+
+/// Encode the layout as the device JPEG.
 pub fn generate_cover(
     title: &str,
     author: &str,
@@ -508,50 +568,85 @@ pub fn generate_cover(
     h: u32,
     levels: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let mut img = Gray8::from_pixel(w, h, Luma([255]));
-    // 2px rectangle outline at inset 20, value 180
-    for t in 0..2u32 {
-        for x in 20..w - 20 {
-            img[(x, 20 + t)] = Luma([180]);
-            img[(x, h - 21 - t)] = Luma([180]);
-        }
-        for y in 20..h - 20 {
-            img[(20 + t, y)] = Luma([180]);
-            img[(w - 21 - t, y)] = Luma([180]);
-        }
-    }
-
-    let font_data = FontDefinitions::default().font_data["Hack"].font.clone();
-    let font = FontArc::try_from_vec(font_data.as_ref().to_vec()).context("Hack font")?;
-
-    let title_size = 36.0;
-    let author_size = 24.0;
-    let max_text_width = w as f32 - 80.0;
-    let mut y = h as f32 / 3.0;
-
-    for line in wrap(&font, title, title_size, max_text_width) {
-        let x = (w as f32 - measure(&font, &line, title_size)) / 2.0;
-        draw_line(&mut img, &font, &line, title_size, x, y + title_size, 30);
-        y += title_size + 8.0;
-    }
-    if !author.is_empty() {
-        y += 40.0;
-        for line in wrap(&font, author, author_size, max_text_width) {
-            let x = (w as f32 - measure(&font, &line, author_size)) / 2.0;
-            draw_line(&mut img, &font, &line, author_size, x, y + author_size, 100);
-            y += author_size + 6.0;
-        }
-    }
-
-    if let Some(levels) = levels {
-        floyd_steinberg_to_levels(&mut img, levels);
-    }
-
+    let img = generate_cover_gray(title, author, w, h, levels);
+    let (w, h) = img.dimensions();
     let mut buf = Vec::new();
     let enc = JpegEncoder::new_with_quality(&mut buf, 85);
     enc.write_image(img.as_raw(), w, h, ExtendedColorType::L8)
         .context("encoding cover")?;
     Ok(buf)
+}
+
+/// Shrink the text size from `want` (step 4) until `text` fits `max_w` x `max_h`
+/// with the +10px line spacing used by the cover layout; returns `min` when even
+/// the smallest size does not fit.
+fn fit_size(font: &FontArc, text: &str, max_w: f32, max_h: f32, want: f32, min: f32) -> f32 {
+    let mut size = want;
+    loop {
+        let lines = wrap(font, text, size, max_w);
+        let block = lines.len() as f32 * (size + 10.0) - 10.0;
+        let widest = lines
+            .iter()
+            .map(|l| measure(font, l, size))
+            .fold(0.0f32, f32::max);
+        if block <= max_h && widest <= max_w {
+            return size;
+        }
+        if size <= min {
+            return min;
+        }
+        size -= 4.0;
+    }
+}
+
+/// Cross-hatch ornament frame: two solid 2px border rules with a 1px diagonal
+/// hatch band (both 45° directions, one line every 7px) between them, along all
+/// four edges.
+fn draw_frame(img: &mut Gray8, w: u32, h: u32) {
+    let outer = 5u32; // outer border inset
+    let inner = 28u32; // inner border inset
+    for t in 0..2u32 {
+        for x in outer..w - outer {
+            img[(x, outer + t)] = Luma([110]);
+            img[(x, h - outer - 1 - t)] = Luma([110]);
+        }
+        for y in outer..h - outer {
+            img[(outer + t, y)] = Luma([110]);
+            img[(w - outer - 1 - t, y)] = Luma([110]);
+        }
+        for x in inner..w - inner {
+            img[(x, inner + t)] = Luma([110]);
+            img[(x, h - inner - 1 - t)] = Luma([110]);
+        }
+        for y in inner..h - inner {
+            img[(inner + t, y)] = Luma([110]);
+            img[(w - inner - 1 - t, y)] = Luma([110]);
+        }
+    }
+    // Hatch band between the two rules. Sweep the top band, mirror to the bottom;
+    // sweep the left band, mirror to the right. Corners overlap consistently.
+    for y in outer + 4..inner - 2 {
+        for x in outer + 4..w - outer - 4 {
+            let v = if (x + y) % 7 == 0 || (x as i32 - y as i32).rem_euclid(7) == 0 {
+                Luma([190])
+            } else {
+                Luma([255])
+            };
+            img[(x, y)] = v;
+            img[(x, h - 1 - y)] = v;
+        }
+    }
+    for x in outer + 4..inner - 2 {
+        for y in outer + 4..h - outer - 4 {
+            let v = if (x + y) % 7 == 0 || (x as i32 - y as i32).rem_euclid(7) == 0 {
+                Luma([190])
+            } else {
+                Luma([255])
+            };
+            img[(x, y)] = v;
+            img[(w - 1 - x, y)] = v;
+        }
+    }
 }
 
 fn measure(font: &FontArc, text: &str, size: f32) -> f32 {
@@ -621,6 +716,11 @@ fn draw_line(
         pen += font.h_advance_unscaled(id) * scale;
     }
     raster.for_each_pixel(|idx, alpha| {
+        // The rasterizer visits every canvas pixel; alpha 0 means untouched, so
+        // writing there would wipe everything drawn before this line.
+        if alpha < 0.005 {
+            return;
+        }
         let px = idx as u32;
         let x = px % w;
         let y = px / w;
