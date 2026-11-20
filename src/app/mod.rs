@@ -90,6 +90,10 @@ pub struct App {
     pub new_folder_name: String,
     pub new_folder_parent: String,
     pub new_folder_opened_frame: usize,
+    /// Frame to request keyboard focus for the name field; cleared once the field has
+    /// focus. The card fades in over its first frames, so the field is only focusable
+    /// once its rect is visible — pending focus lands on the first visible frame.
+    pub new_folder_focus_frame: Option<usize>,
     pub nav: Vec<Nav>,
     pub shelves: Vec<Shelf>,
     pub feed_title: String,
@@ -186,6 +190,7 @@ impl App {
             new_folder_name: String::new(),
             new_folder_parent: String::new(),
             new_folder_opened_frame: 0,
+            new_folder_focus_frame: None,
             frame: 0,
             nav: Vec::new(),
             shelves: Vec::new(),

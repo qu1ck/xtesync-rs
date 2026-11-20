@@ -276,6 +276,37 @@ fn searching_from_the_books_panel_sends_the_query() {
 }
 
 #[test]
+fn enter_in_the_search_box_runs_the_search() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    // Click the empty field by its placeholder, so it holds keyboard focus.
+    let (pos, _) = text_pos(&out, "Search books").expect("placeholder painted");
+    click(&ctx, &mut app, pos);
+    app.query = "dune".to_string();
+    render(&ctx, &mut app, 1);
+    press_key(&ctx, &mut app, egui::Key::Enter);
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::Search("dune".to_string()),
+        "Enter runs the same search as Go"
+    );
+    assert!(app.crumbs.is_empty(), "the search restarts the trail");
+}
+
+#[test]
 fn every_text_field_placeholder_is_muted_in_the_dark_theme() {
     // A hint is painted at weak-text alpha over the field's background, so judge the
     // brightness it composites to, not the raw color. The field bg is the theme's

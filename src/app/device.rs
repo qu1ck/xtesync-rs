@@ -78,6 +78,7 @@ impl App {
                 self.new_folder_name = String::new();
                 self.new_folder_open = true;
                 self.new_folder_opened_frame = self.frame;
+                self.new_folder_focus_frame = Some(self.frame);
             }
             if small_button(ui, "Download")
                 && let Some(p) = self.selected_file.clone()

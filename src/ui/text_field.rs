@@ -18,14 +18,15 @@ const PADDING_X: f32 = 12.0;
 /// The left icon slot arms reserves: 16 px glyph plus 8 px spacing.
 const ICON_SLOT: f32 = 24.0;
 
-/// A text field with a placeholder, an optional label, an optional left icon, and
-/// optional password masking.
+/// A text field with a placeholder, an optional label, an optional left icon, optional
+/// password masking, and optional keyboard focus on the frame it is drawn.
 pub struct TextField {
     placeholder: String,
     label: Option<String>,
     width: f32,
     password: bool,
     icon: Option<String>,
+    focus: bool,
 }
 
 impl TextField {
@@ -36,6 +37,7 @@ impl TextField {
             width: 200.0,
             password: false,
             icon: None,
+            focus: false,
         }
     }
 
@@ -61,6 +63,12 @@ impl TextField {
         self
     }
 
+    /// Request keyboard focus for the field on the frame it is drawn.
+    pub fn focus(mut self, focus: bool) -> Self {
+        self.focus = focus;
+        self
+    }
+
     /// The label (when set) above the field, then the field editing `text`.
     pub fn show(self, ui: &mut Ui, text: &mut String) -> Response {
         let theme = ui.ctx().armas_theme();
@@ -82,59 +90,74 @@ impl TextField {
     fn field(self, ui: &mut Ui, text: &mut String, theme: &armas::theme::Theme) -> Response {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(self.width, HEIGHT), Sense::click_and_drag());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            painter.rect_filled(rect, CORNER_RADIUS, theme.background());
-            let stroke = Stroke::new(
-                if response.has_focus() {
-                    2.0_f32
-                } else {
-                    1.0_f32
-                },
-                if response.has_focus() {
-                    theme.ring()
-                } else {
-                    theme.input()
-                },
-            );
-            painter.rect_stroke(rect, CORNER_RADIUS, stroke, egui::StrokeKind::Inside);
-
-            // Layout: [left_icon] [text] inside the horizontal padding.
-            let mut x = rect.left() + PADDING_X;
-            if let Some(icon) = &self.icon {
-                let icon_galley =
-                    painter.layout_no_wrap(icon.clone(), FontId::proportional(16.0), theme.muted());
-                let pos = egui::pos2(x, rect.center().y - icon_galley.size().y / 2.0);
-                painter.galley(pos, icon_galley, theme.muted_foreground());
-                x += ICON_SLOT;
-            }
-            let text_rect = Rect::from_min_max(
-                egui::pos2(x, rect.top()),
-                egui::pos2(rect.right() - PADDING_X, rect.bottom()),
-            );
-
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(text_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            child
-                .style_mut()
-                .text_styles
-                .insert(TextStyle::Body, FontId::proportional(theme.typography.base));
-
-            let mut edit = TextEdit::singleline(text)
-                .hint_text(self.placeholder)
-                .desired_width(text_rect.width())
-                .frame(false)
-                .font(TextStyle::Body)
-                .vertical_align(Align::Center)
-                .text_color(theme.foreground());
-            if self.password {
-                edit = edit.password(true);
-            }
-            child.add(edit);
+        if !ui.is_rect_visible(rect) {
+            return response;
         }
-        response
+        ui.painter()
+            .rect_filled(rect, CORNER_RADIUS, theme.background());
+
+        // Layout: [left_icon] [text] inside the horizontal padding.
+        let mut x = rect.left() + PADDING_X;
+        if self.icon.is_some() {
+            x += ICON_SLOT;
+        }
+        let text_rect = Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(rect.right() - PADDING_X, rect.bottom()),
+        );
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child
+            .style_mut()
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(theme.typography.base));
+
+        let mut edit = TextEdit::singleline(text)
+            .hint_text(self.placeholder)
+            .desired_width(text_rect.width())
+            .frame(false)
+            .font(TextStyle::Body)
+            .vertical_align(Align::Center)
+            .text_color(theme.foreground());
+        if self.password {
+            edit = edit.password(true);
+        }
+        let edit_response = child.add(edit);
+        if self.focus {
+            edit_response.request_focus();
+        }
+
+        // The ring follows the `TextEdit`, not the chrome rect: the click that focuses
+        // the field lands on the `TextEdit` (the topmost layer over the rect), so the
+        // rect's own `has_focus` never sees the field focused.
+        let painter = ui.painter();
+        let stroke = Stroke::new(
+            if edit_response.has_focus() {
+                2.0_f32
+            } else {
+                1.0_f32
+            },
+            if edit_response.has_focus() {
+                theme.ring()
+            } else {
+                theme.input()
+            },
+        );
+        painter.rect_stroke(rect, CORNER_RADIUS, stroke, egui::StrokeKind::Inside);
+
+        if let Some(icon) = &self.icon {
+            let icon_galley =
+                painter.layout_no_wrap(icon.clone(), FontId::proportional(16.0), theme.muted());
+            let pos = egui::pos2(
+                rect.left() + PADDING_X,
+                rect.center().y - icon_galley.size().y / 2.0,
+            );
+            painter.galley(pos, icon_galley, theme.muted_foreground());
+        }
+        edit_response
     }
 }

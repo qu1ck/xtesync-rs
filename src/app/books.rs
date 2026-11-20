@@ -72,11 +72,16 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let width = ui.available_width() - 54.0;
-            ui::TextField::new("Search books")
+            let field = ui::TextField::new("Search books")
                 .icon("🔍")
                 .width(width)
                 .show(ui, &mut self.query);
-            if ui::small_button(ui, "Go") {
+            // Enter in the field runs the same search as the Go button: the
+            // single-line `TextEdit` surrenders focus on Enter, and egui does not
+            // consume the key, so the press shows up on the response.
+            if ui::small_button(ui, "Go")
+                || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
                 self.restart_trail();
                 self.send(Cmd::Search(self.query.clone()));
             }

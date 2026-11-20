@@ -418,6 +418,38 @@ fn new_folder_button_opens_the_name_prompt() {
 }
 
 #[test]
+fn name_prompt_takes_focus_and_enter_creates() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    device_root(&mut app);
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "New folder").expect("new folder button painted"),
+    );
+    assert!(app.new_folder_open, "the prompt opened");
+    render(&ctx, &mut app, 3);
+    // Nothing else was clicked, so typed text lands in the name field only if the
+    // prompt handed it keyboard focus on opening.
+    type_text(&ctx, &mut app, "Series");
+    assert_eq!(
+        app.new_folder_name, "Series",
+        "the name field took focus on open"
+    );
+    press_key(&ctx, &mut app, egui::Key::Enter);
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::DeviceMkdir("/Books".to_string(), "Series".to_string()),
+        "Enter in the field confirms like Create"
+    );
+    assert!(!app.new_folder_open, "the prompt closes on Enter");
+}
+
+#[test]
 fn create_sends_mkdir_for_the_typed_name() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (_ev_tx, ev_rx) = mpsc::channel(8);

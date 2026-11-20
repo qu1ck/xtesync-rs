@@ -334,9 +334,11 @@ impl App {
         }
     }
 
-    /// New-folder prompt: Create sends `Cmd::DeviceMkdir(parent, name)`, the worker
-    /// creates the folder and refetches the parent listing. Cancel, Escape, or a
-    /// backdrop click closes the prompt; a name with `/` never reaches the device.
+    /// New-folder prompt: Create, or Enter in the name field, sends
+    /// `Cmd::DeviceMkdir(parent, name)`; the worker creates the folder and refetches
+    /// the parent listing. The field takes keyboard focus on the frame the prompt
+    /// opens. Cancel, Escape, or a backdrop click closes the prompt; a name with `/`
+    /// never reaches the device.
     pub(crate) fn render_new_folder(&mut self, ctx: &Context) {
         if !self.new_folder_open {
             return;
@@ -353,17 +355,29 @@ impl App {
                 frame: self.frame,
             },
             |ui, _| {
-                let prompt = ui
-                    .vertical(|ui| {
-                        crate::ui::TextField::new("folder name")
-                            .label("name")
-                            .width(220.0)
-                            .show(ui, &mut self.new_folder_name);
-                    })
-                    .response
-                    .rect
-                    .height();
-                (ModalAction::Stay, prompt)
+                // The field takes keyboard focus on the frame the prompt opens, and
+                // Enter in it (single-line `TextEdit` surrenders focus on Enter, key
+                // unconsumed) confirms like the Create button.
+                let prompt = ui.vertical(|ui| {
+                    let field = crate::ui::TextField::new("folder name")
+                        .label("name")
+                        .width(220.0)
+                        .focus(self.new_folder_focus_frame.is_some())
+                        .show(ui, &mut self.new_folder_name);
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // The fade-in frames leave the field clipped, so the focus request
+                    // stays pending until the frame the field is drawn with focus set.
+                    if ui.is_rect_visible(field.rect) {
+                        self.new_folder_focus_frame = None;
+                    }
+                    enter
+                });
+                let action = if prompt.inner {
+                    ModalAction::Save
+                } else {
+                    ModalAction::Stay
+                };
+                (action, prompt.response.rect.height())
             },
         );
         if matches!(out.action, ModalAction::Save) {
