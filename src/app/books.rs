@@ -72,8 +72,8 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let width = ui.available_width() - 54.0;
-            SearchInput::new()
-                .placeholder("Search books")
+            ui::TextField::new("Search books")
+                .icon("🔍")
                 .width(width)
                 .show(ui, &mut self.query);
             if ui::small_button(ui, "Go") {

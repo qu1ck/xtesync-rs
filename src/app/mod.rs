@@ -452,7 +452,15 @@ impl App {
         // `Visuals`, so both are switched together.
         if self.cfg.dark_theme() {
             ctx.set_armas_theme(Theme::dark());
-            ctx.set_visuals(egui::Visuals::dark());
+            let mut visuals = egui::Visuals::dark();
+            // Text-field placeholders: egui paints a `TextEdit` hint at the theme's text
+            // color multiplied by `weak_text_alpha`. At the dark default of 0.6 that
+            // composites to ~113 over the near-black field, the same brightness as the
+            // labels around the field, so a hint reads as typed text. 0.55 composites to
+            // ~55: clearly fainter than the labels, and far fainter than typed text
+            // (zinc-50), while staying readable.
+            visuals.weak_text_alpha = 0.55;
+            ctx.set_visuals(visuals);
         } else {
             ctx.set_armas_theme(Theme::light());
             ctx.set_visuals(egui::Visuals::light());

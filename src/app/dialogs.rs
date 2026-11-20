@@ -60,7 +60,10 @@ impl App {
                 // Read once so the draft borrow below does not fight the tab field.
                 let tab = self.settings_tab;
                 // `max_h` is the card's height budget: the form scrolls inside the card,
-                // and the footer's row stays visible below it.
+                // and the footer's row stays visible below it. The closure returns the
+                // height its content used, not the height it was handed — the card sizes
+                // to the content, so a `Ui::columns` rect that fills the scroll area
+                // cannot ratchet the card taller frame after frame.
                 let form = egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
                     .max_height(max_h)
@@ -71,16 +74,16 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.label("OPDS server");
                                     ui.label("base_url");
-                                    Input::new("http://host:6060/api/v1/opds")
+                                    crate::ui::TextField::new("http://host:6060/api/v1/opds")
                                         .width(360.0)
                                         .show(ui, &mut d.opds.base_url);
                                 });
                                 ui.horizontal(|ui| {
-                                    Input::new("username")
+                                    crate::ui::TextField::new("username")
                                         .label("username")
                                         .width(170.0)
                                         .show(ui, &mut d.opds.username);
-                                    Input::new("password")
+                                    crate::ui::TextField::new("password")
                                         .label("password")
                                         .password(true)
                                         .width(170.0)
@@ -91,20 +94,20 @@ impl App {
                                     ui.label(
                                 "manual_host (discovery fallback; device web server is on port 80)",
                             );
-                                    Input::new("manual_host")
+                                    crate::ui::TextField::new("manual_host")
                                         .width(210.0)
                                         .show(ui, &mut d.device.manual_host);
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("upload_dir");
-                                    Input::new("/Books")
+                                    crate::ui::TextField::new("/Books")
                                         .width(110.0)
                                         .show(ui, &mut d.device.upload_dir);
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Paths");
                                     ui.label("staging_dir");
-                                    Input::new("$HOME/.cache/xtesync")
+                                    crate::ui::TextField::new("$HOME/.cache/xtesync")
                                         .width(360.0)
                                         .show(ui, &mut d.paths.staging_dir);
                                 });
@@ -123,33 +126,48 @@ impl App {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Book cover thumbnail height (px, 30-1000)");
-                                    Input::new("250")
+                                    crate::ui::TextField::new("250")
                                         .label("cover_size")
                                         .width(110.0)
                                         .show(ui, &mut self.cover_size_text);
                                 });
+                                // The rows' rects, one per row plus the gaps between them.
+                                ui.cursor().min.y - ui.max_rect().min.y
                             }
                             SettingsTab::Conversion => {
-                                ui.horizontal(|ui| {
-                                    ui.label("target display");
-                                    if ui
-                                        .selectable_label(d.optimize.device == "x4", "X4 (480x800)")
-                                        .clicked()
-                                    {
-                                        d.optimize.device = "x4".to_string();
-                                    }
-                                    if ui
-                                        .selectable_label(d.optimize.device == "x3", "X3 (528x792)")
-                                        .clicked()
-                                    {
-                                        d.optimize.device = "x3".to_string();
-                                    }
-                                });
+                                let preset = ui
+                                    .horizontal(|ui| {
+                                        ui.label("target display");
+                                        if ui
+                                            .selectable_label(
+                                                d.optimize.device == "x4",
+                                                "X4 (480x800)",
+                                            )
+                                            .clicked()
+                                        {
+                                            d.optimize.device = "x4".to_string();
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                d.optimize.device == "x3",
+                                                "X3 (528x792)",
+                                            )
+                                            .clicked()
+                                        {
+                                            d.optimize.device = "x3".to_string();
+                                        }
+                                    })
+                                    .response
+                                    .rect
+                                    .height();
                                 ui.add_space(4.0);
                                 // Sixteen toggles in two columns, so every label starts on the
                                 // same x: image steps on the left, text and structure on the
-                                // right.
-                                ui.columns(2, |cols| {
+                                // right. A column's rect fills the whole scroll area, so the
+                                // measured height is what each column's cursor advanced by —
+                                // the checkbox stack — not the rect, which tracks the card's
+                                // height and would grow it every frame.
+                                let columns = ui.columns(2, |cols| {
                                     let (left, right) = cols.split_at_mut(1);
                                     left[0].label("image pipeline");
                                     for (on, label) in [
@@ -189,12 +207,12 @@ impl App {
                                     ] {
                                         right[0].checkbox(on, label);
                                     }
+                                    (left[0].cursor().min.y - left[0].max_rect().min.y)
+                                        .max(right[0].cursor().min.y - right[0].max_rect().min.y)
                                 });
+                                preset + 4.0 + columns
                             }
                         }
-                        // The height the form used, not the height the scroll area
-                        // was given: the card sizes to the content.
-                        ui.cursor().min.y - ui.max_rect().min.y
                     });
                 // The card sizes to the form: the tab strip, the 8 px gap, and the
                 // form's used height.
@@ -337,7 +355,7 @@ impl App {
             |ui, _| {
                 let prompt = ui
                     .vertical(|ui| {
-                        Input::new("folder name")
+                        crate::ui::TextField::new("folder name")
                             .label("name")
                             .width(220.0)
                             .show(ui, &mut self.new_folder_name);

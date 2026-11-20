@@ -152,6 +152,71 @@ fn clicking_a_field_inside_the_modal_keeps_it_open() {
 }
 
 #[test]
+fn clicking_the_close_x_closes_the_settings_modal() {
+    let mut app = app();
+    app.settings_open = true;
+    let ctx = egui::Context::default();
+    // Settle the content-sized card, so the header is where the app lays the ✕ out.
+    let out = render(&ctx, &mut app, 4);
+    let card = card_rect(&out);
+    click(&ctx, &mut app, close_x_rect(&out, card).center());
+    assert!(!app.settings_open, "the close ✕ closes the modal");
+}
+
+#[test]
+fn pressing_escape_closes_the_settings_modal() {
+    let mut app = app();
+    app.settings_open = true;
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    // The pointer ends up inside the card, the position Escape is read at.
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "OPDS server").expect("label painted"),
+    );
+    assert!(app.settings_open, "the label click kept the modal open");
+    press_key(&ctx, &mut app, egui::Key::Escape);
+    assert!(!app.settings_open, "Escape closes the modal");
+}
+
+#[test]
+fn typing_into_a_field_edits_the_draft() {
+    let mut app = app();
+    app.settings_open = true;
+    app.settings_draft.opds.base_url = String::new();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "http://host:6060/api/v1/opds").expect("base_url field painted"),
+    );
+    type_text(&ctx, &mut app, "abc");
+    assert_eq!(
+        app.settings_draft.opds.base_url, "abc",
+        "typing lands in the field the click focused"
+    );
+}
+
+#[test]
+fn clicking_a_card_label_keeps_the_modal_open() {
+    let mut app = app();
+    app.settings_open = true;
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "OPDS server").expect("label painted"),
+    );
+    assert!(
+        app.settings_open,
+        "a click on non-interactive card text is not a backdrop click"
+    );
+}
+
+#[test]
 fn settings_button_opens_the_modal_and_it_stays_open() {
     let mut app = app();
     let ctx = egui::Context::default();
@@ -783,4 +848,109 @@ fn modal_cards_size_to_their_content() {
         card_c < 250.0,
         "the folder prompt must size to its one input row: card {card_c}"
     );
+}
+
+/// The modal survives repeated open/close cycles: the card stays content-sized (never
+/// growing into the window with the footer pushed off-screen), the fields stay focusable
+/// and typable, the checkboxes keep toggling, and both close paths — Save and the ✕ —
+/// keep working.
+#[test]
+fn open_close_cycles_keep_the_form_alive() {
+    let ctx = egui::Context::default();
+    let client = ctx.input(|i| i.content_rect().height());
+    let mut app = app();
+    for i in 0..10 {
+        let out = render(&ctx, &mut app, 3);
+        click(
+            &ctx,
+            &mut app,
+            text_center(&out, "Settings").expect("Settings button painted"),
+        );
+        let out = render(&ctx, &mut app, 4);
+        assert!(app.settings_open, "cycle {i}: the modal opened");
+
+        let card = card_rect(&out);
+        assert!(
+            card.height() < client - 300.0,
+            "cycle {i}: the General card is content-sized, not window-filling: {:?}",
+            card.size()
+        );
+
+        // The field paints its current text; an empty field paints its placeholder,
+        // so the needle follows what the field shows this cycle.
+        let needle = if app.settings_draft.opds.base_url.is_empty() {
+            "http://host:6060/api/v1/opds"
+        } else {
+            app.settings_draft.opds.base_url.as_str()
+        };
+        let field = text_center(&out, needle).expect("base_url field painted");
+        click(&ctx, &mut app, field);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "cycle {i}: the click focused a widget"
+        );
+        if i == 0 {
+            let before = app.settings_draft.opds.base_url.clone();
+            type_text(&ctx, &mut app, "z");
+            assert_eq!(
+                app.settings_draft.opds.base_url,
+                format!("{before}z"),
+                "cycle {i}: typing lands in the focused field"
+            );
+        }
+
+        // Save applies and closes; the next cycle opens a fresh modal.
+        let out = render(&ctx, &mut app, 3);
+        click(
+            &ctx,
+            &mut app,
+            text_center(&out, "Save").expect("Save painted"),
+        );
+        assert!(!app.settings_open, "cycle {i}: Save closed the modal");
+    }
+}
+
+/// The Conversion tab's sixteen toggles stay in two columns and clickable across
+/// open/close cycles, and the header ✕ closes the modal every cycle.
+#[test]
+fn conversion_cycles_keep_the_checkboxes_alive() {
+    let ctx = egui::Context::default();
+    let client = ctx.input(|i| i.content_rect().height());
+    let mut app = app();
+    for i in 0..10 {
+        app.settings_open = true;
+        app.settings_opened_frame = app.frame;
+        let out = render(&ctx, &mut app, 4);
+        click(
+            &ctx,
+            &mut app,
+            text_center(&out, "Conversion").expect("Conversion tab painted"),
+        );
+        let out = render(&ctx, &mut app, 4);
+        let card = card_rect(&out);
+        assert!(
+            card.height() < client - 300.0,
+            "cycle {i}: the Conversion card is content-sized, not window-filling: {:?}",
+            card.size()
+        );
+        let was = app.settings_draft.optimize.grayscale;
+        click(
+            &ctx,
+            &mut app,
+            text_center(&out, "grayscale").expect("grayscale checkbox painted"),
+        );
+        render(&ctx, &mut app, 2);
+        assert_eq!(
+            app.settings_draft.optimize.grayscale, !was,
+            "cycle {i}: the checkbox toggled"
+        );
+
+        let out = render(&ctx, &mut app, 4);
+        let card = card_rect(&out);
+        click(&ctx, &mut app, close_x_rect(&out, card).center());
+        assert!(
+            !app.settings_open,
+            "cycle {i}: the close ✕ closed the modal"
+        );
+    }
 }

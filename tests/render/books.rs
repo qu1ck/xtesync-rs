@@ -276,6 +276,55 @@ fn searching_from_the_books_panel_sends_the_query() {
 }
 
 #[test]
+fn every_text_field_placeholder_is_muted_in_the_dark_theme() {
+    // A hint is painted at weak-text alpha over the field's background, so judge the
+    // brightness it composites to, not the raw color. The field bg is the theme's
+    // background (zinc-950).
+    let bg = 9.0;
+    let composited = |c: egui::Color32| {
+        let a = f32::from(c[3]) / 255.0;
+        a * f32::from(c[0]) + (1.0 - a) * bg
+    };
+    let mut app = app();
+    app.settings_open = true;
+    // Empty fields paint their hints: the defaults fill `upload_dir` and `staging_dir`.
+    app.settings_draft.device.upload_dir = String::new();
+    app.settings_draft.paths.staging_dir = String::new();
+    app.cover_size_text = String::new();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    // One hint per text-field area; no field label spells these strings, so the galley
+    // match finds the placeholder, not a label.
+    for needle in [
+        "Search books",
+        "http://host:6060/api/v1/opds",
+        "manual_host",
+        "/Books",
+        "$HOME/.cache/xtesync",
+        "250",
+    ] {
+        let color = text_color(&out, needle).unwrap_or_else(|| panic!("{needle} painted no text"));
+        let b = composited(color);
+        // Fields inside the dialog card fade in with it, so they read fainter; the
+        // search box, outside the card, lands at the top of the band.
+        assert!(
+            (25.0..=60.0).contains(&b),
+            "placeholder {needle} is neither faint nor readable: {color:?} -> {b:.1}"
+        );
+    }
+    // Typed text uses the theme foreground at full alpha: a hint has to read clearly
+    // fainter than what the user has typed.
+    app.query = "dune".to_string();
+    let out = render(&ctx, &mut app, 2);
+    let typed = text_color(&out, "dune").expect("typed text painted");
+    assert!(
+        composited(typed) >= 200.0,
+        "typed text must stay far brighter than the hint: {typed:?} -> {:.1}",
+        composited(typed)
+    );
+}
+
+#[test]
 fn html_summaries_render_as_text_without_tags() {
     let mut app = app();
     app.apply_event(Ev::Feed {

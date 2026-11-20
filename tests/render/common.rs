@@ -180,6 +180,28 @@ pub fn text_pos(out: &egui::FullOutput, needle: &str) -> Option<(egui::Pos2, egu
     })
 }
 
+/// The color the first galley of `needle` was painted with.
+///
+/// A glyph keeps the color baked into the galley; the shape's override/fallback color
+/// only fills the glyph vertices still marked `PLACEHOLDER`.
+pub fn text_color(out: &egui::FullOutput, needle: &str) -> Option<egui::Color32> {
+    out.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Text(text) = &clipped.shape
+            && text.galley.text() == needle
+        {
+            let row = &text.galley.rows[0];
+            let glyph_verts = &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()];
+            let baked = glyph_verts
+                .iter()
+                .map(|v| v.color)
+                .find(|c| *c != egui::Color32::PLACEHOLDER);
+            Some(baked.unwrap_or_else(|| text.override_text_color.unwrap_or(text.fallback_color)))
+        } else {
+            None
+        }
+    })
+}
+
 pub fn render(ctx: &egui::Context, app: &mut App, frames: usize) -> egui::FullOutput {
     let mut out = None;
     for i in 0..frames {
@@ -266,6 +288,73 @@ pub fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
         modifiers: Default::default(),
     });
     let _ = ctx.run(events, |ctx| app.render(ctx));
+}
+
+/// The app's close ✕ rect. `draw_close` paints two 1.5 px segments shrunk a quarter of
+/// the rect's width (4 px for the 16 px icon) inside the rect it is handed, so the icon's
+/// bounding box expands 4 px back to the hit rect. Only short segments inside the card's
+/// top region count — the pane separators are long.
+pub fn close_x_rect(out: &egui::FullOutput, card: egui::Rect) -> egui::Rect {
+    let mut icon = egui::Rect::NOTHING;
+    for c in out.shapes.iter() {
+        if let egui::epaint::Shape::LineSegment { points, stroke } = &c.shape
+            && stroke.width == 1.5
+            && points[0].x > card.left()
+            && points[0].x < card.right()
+            && points[0].y > card.top()
+            && points[0].y < card.top() + 80.0
+        {
+            icon = icon.union(egui::Rect::from_min_max(points[0], points[1]));
+        }
+    }
+    assert!(icon.min.x < icon.max.x, "the modal's close ✕ is painted");
+    icon.expand(4.0)
+}
+
+/// The modal card's rect. arms' `Dialog` frame paints a shadow behind the card rect, so
+/// the shape is a `Shape::Vec` whose second member is the rounded rect: corner radius 8
+/// with a 1 px stroke, which nothing else in the app draws.
+pub fn card_rect(out: &egui::FullOutput) -> egui::Rect {
+    fn card(shape: &egui::epaint::Shape) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Rect(r)
+                if r.corner_radius == egui::CornerRadius::same(8) && r.stroke.width == 1.0 =>
+            {
+                Some(r.rect)
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().find_map(card),
+            _ => None,
+        }
+    }
+    out.shapes
+        .iter()
+        .filter_map(|c| card(&c.shape))
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("modal card frame painted")
+}
+
+/// One key press and release, in a frame the app renders.
+pub fn press_key(ctx: &egui::Context, app: &mut App, key: egui::Key) {
+    let mut events = RawInput::default();
+    for pressed in [true, false] {
+        events.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    let _ = ctx.run(events, |ctx| app.render(ctx));
+}
+
+/// Types `text` into the widget that has keyboard focus, one frame per character.
+pub fn type_text(ctx: &egui::Context, app: &mut App, text: &str) {
+    for ch in text.chars() {
+        let mut events = RawInput::default();
+        events.events.push(egui::Event::Text(ch.to_string()));
+        let _ = ctx.run(events, |ctx| app.render(ctx));
+    }
 }
 
 pub fn recv_cmd(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Cmd {

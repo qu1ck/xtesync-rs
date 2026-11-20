@@ -1,6 +1,6 @@
-//! One dialog shell for every modal in the app, on top of `armas::Dialog`: the
-//! backdrop, Escape, the fade-in, the header title and the close ✕ all come from the
-//! component; the app supplies a body and gets a footer with the action buttons.
+//! One dialog shell for every modal in the app, on top of `armas::Dialog`: the backdrop,
+//! Escape, the fade-in, the header title and its close ✕ come from the component; the app
+//! supplies the body and a footer with the action buttons.
 
 use armas::ext::ArmasContextExt;
 
@@ -16,7 +16,7 @@ pub enum ModalAction {
 pub struct ModalOutcome {
     pub action: ModalAction,
     /// The modal must close: footer Cancel, close ✕, Escape, backdrop click — with the
-    /// opening-frame and inside-the-card clicks filtered out.
+    /// opening-frame click and card-text clicks filtered out.
     pub close: bool,
 }
 
@@ -33,24 +33,29 @@ pub struct ModalSpec<'a> {
 }
 
 /// The card's fixed chrome, in px: armas' `PADDING` of 24 on the top and bottom, the
-/// header row (the 18 px title label next to the 16 px close ✕), the 16 px `GAP` above
-/// the body and the one above the footer row, and the footer row of 32 px small buttons.
-/// The body's height budget is the window's client height minus this, so the
-/// content-sized card fits the client area.
+/// header row (the 18 px title label, with the close ✕ at its right end), the 16 px
+/// `GAP` under the header, the `GAP` above the footer, and the footer row of 32 px
+/// small buttons. The body's height budget is the window's client height minus this,
+/// so the content-sized card fits the client area.
 const CARD_CHROME: f32 = 24.0 + 22.0 + 16.0 + 16.0 + 32.0 + 24.0;
 /// The smallest body height the modal hands a body, for a very short window.
 const MIN_BODY_H: f32 = 40.0;
 
 /// One `armas::Dialog` titled `title`, `body` above a right-aligned footer of
 /// `primary` and Cancel. `opened` is the frame the modal opened on, `frame` the current
-/// frame. `body` gets the height it may use — the window's client height minus the card's
-/// chrome, and no more than its own measured height — and returns its natural height so
-/// the next frame sizes the card to it.
+/// frame. `body` gets the height it may use — the window's client height minus the
+/// card's chrome, and no more than its own measured height — and returns its natural
+/// height so the next frame sizes the card to it.
 ///
-/// The click that opened the modal reports a backdrop click, so `closed` is ignored
-/// until `frame > opened + 1`. Dialog's backdrop is a screen-sized click target behind
-/// the card, and card labels are not interactive, so a click on card text reaches the
-/// backdrop: a `closed` whose pointer is inside the card rect is ignored too.
+/// The card is `closable`, so arms' own close ✕ sits in the header row's right corner,
+/// and `closed` reports the ✕, Escape, and the backdrop. The backdrop is a screen-sized
+/// click target, so the app filters the two cases arms cannot tell apart: the click that
+/// opened the modal (`frame > opened + 1`), and a press inside the card that hits no
+/// widget and falls through to the backdrop (`backdrop_clicked` with the press point
+/// inside the card keeps the modal open). The backdrop close counts only on the press
+/// frame: the opening click's release lands in a later frame, when `pressed` is already
+/// false, so a press-gated backdrop close ignores it, and a real outside click closes
+/// on its press.
 pub fn modal(
     ctx: &egui::Context,
     spec: ModalSpec<'_>,
@@ -91,13 +96,20 @@ pub fn modal(
         });
     });
     ctx.data_mut(|d| d.insert_temp(state_id, natural));
-    let inside = ctx.input(|i| {
-        resp.response
-            .rect
-            .contains(i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO))
+    let card = resp.response.rect;
+    let (press, pressed, esc) = ctx.input(|i| {
+        (
+            i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO),
+            i.pointer.primary_pressed(),
+            i.key_pressed(egui::Key::Escape),
+        )
     });
+    // arms' `closed` on the ✕ or Escape never reports the backdrop; the backdrop close
+    // is a press outside the card, in this frame.
+    let backdrop_close = resp.backdrop_clicked && pressed && !card.contains(press);
     ModalOutcome {
         action,
-        close: resp.closed && spec.frame > spec.opened + 1 && !inside,
+        close: spec.frame > spec.opened + 1
+            && (esc || (resp.closed && !resp.backdrop_clicked) || backdrop_close),
     }
 }
