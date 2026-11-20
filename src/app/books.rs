@@ -131,46 +131,53 @@ impl App {
             });
         }
 
-        // Hover tints a row one notch off the pane background: 8% toward white on a
-        // dark theme, 8% toward black on a light one.
-        let dark = ui.ctx().style().visuals.dark_mode;
-        let bg = theme.colors.background;
-        let hover_bg = armas::lerp_color(
-            egui::Color32::from_rgb(bg[0], bg[1], bg[2]),
-            if dark {
-                egui::Color32::WHITE
-            } else {
-                egui::Color32::BLACK
-            },
-            0.08,
-        );
         // The status bar is a separate panel, so the list fills the whole central pane.
         ui::fill_list(ui, "book_list", 0.0, |ui| {
             for (i, entry) in self.books.clone().into_iter().enumerate() {
                 let open = entry.open_url();
                 let selected = self.selected_books.contains(&i);
-                // The frame paints its fill before the content, so a ticked row tints
-                let bg = if selected {
-                    theme.accent()
-                } else if self.hovered_book == Some(i) {
-                    hover_bg
-                } else {
-                    egui::Color32::TRANSPARENT
+                let hovered = self.hovered_book == Some(i);
+                let row_id = ui.id().with(("book_row", i));
+                // The row is the selection toggle. Its clickable strip is the row's rect
+                // from the last frame, reserved and registered before the row is laid out,
+                // so a press on the Open button inside the row reaches the button while
+                // any other press in the row ticks the row.
+                let prev = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<egui::Rect>(row_id))
+                    .unwrap_or(egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(ui.available_width(), 0.0),
+                    ));
+                let (strip, row_resp) = {
+                    let (_, rect) = ui.allocate_space(prev.size());
+                    (rect, ui.interact(rect, row_id, egui::Sense::click()))
                 };
-                let row = egui::Frame::new()
-                    .fill(bg)
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(6, 4))
-                    .show(ui, |ui| {
-                        // Three sections: checkbox at the left, title and full
-                        // description in the middle, which grows to absorb every
-                        // spare pixel, and the cover — the Open button on a feed
-                        // link row — hugging the right border.
+                // The selection look is painted inside the band with `StrokeKind::Inside`,
+                // so the frame's 1.5px stroke never changes the band's geometry: the band
+                // is `ROW_PADDING` wide on every side in both states, and the content
+                // laid out inside it is identical ticked or not. (`egui::Frame` grows its
+                // rect by `stroke.width` on every side, which is what made a ticked row
+                // narrow its inner width and feed a taller band to the next frame.)
+                // The band is painted from its rect registered last frame, before the row
+                // is laid out, so the fill and frame sit behind the row's text.
+                ui::paint_row(ui, strip, &theme, selected, hovered);
+                let pad = f32::from(ui::ROW_PADDING);
+                let inner = egui::Rect::from_min_max(
+                    strip.min + egui::vec2(pad, pad),
+                    strip.max - egui::vec2(pad, pad),
+                );
+                let row = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("book_row_scope", i))
+                        .max_rect(inner),
+                    |ui| {
+                        // Two sections: the title and full description on the left,
+                        // growing to absorb every spare pixel, and the cover — the Open
+                        // button on a feed link row — hugging the right border.
                         let cover_url = entry.cover_url();
                         let cover = cover_url.as_deref().and_then(|u| self.covers.get(u));
                         let cover_w = cover.as_ref().map(|c| c.size[0] as f32).unwrap_or(0.0);
-                        let cover_h = cover.as_ref().map(|c| c.size[1] as f32).unwrap_or(0.0);
-                        let box_w = ui.spacing().icon_width + ui.spacing().button_padding.x * 2.0;
                         let gap = ui.spacing().item_spacing.x;
                         let right = ui.max_rect().max.x;
                         // The right section always fits the row's button, cover
@@ -188,44 +195,31 @@ impl App {
                             + 24.0;
                         let right_w = cover_w.max(button_w);
                         let cover_x = right - right_w;
-                        let middle_w = (cover_x - ui.cursor().min.x - box_w - gap * 2.0).max(120.0);
+                        let middle_w = (cover_x - ui.cursor().min.x - gap).max(120.0);
                         let top = ui.cursor().min.y;
-                        ui.horizontal(|ui| {
-                            if open.is_none() {
-                                let mut ticked = selected;
-                                // The box rides at the vertical middle of the cover slot;
-                                // rows without a cover keep the plain left position.
-                                let slot = ui.allocate_ui_with_layout(
-                                    egui::Vec2::new(box_w, cover_h),
-                                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                                    |ui| ui.checkbox(&mut ticked, ""),
-                                );
-                                if slot.inner.changed() {
-                                    if ticked {
-                                        self.selected_books.push(i);
-                                    } else {
-                                        self.selected_books.retain(|x| *x != i);
-                                    }
-                                }
-                            }
-                            ui.allocate_ui_with_layout(
+                        let text = ui.horizontal(|ui| {
+                            let mid = ui.allocate_ui_with_layout(
                                 egui::Vec2::new(middle_w, ui.available_height()),
                                 egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
-                                    ui.label(
+                                    // Selectable: a press-drag over the title selects its
+                                    // text; the row treats the label's click as a click
+                                    // on the row (checked after the layout).
+                                    let title = ui.add(egui::Label::new(
                                         egui::RichText::new(format!(
                                             "{} - {}",
                                             entry.title, entry.author
                                         ))
                                         .strong()
                                         .heading(),
-                                    );
+                                    ));
                                     // Calibre summaries are HTML; the whole text is laid
                                     // out with its formatting, never truncated.
-                                    crate::html::render_segments(
+                                    let labels = crate::html::render_segments(
                                         ui,
                                         &crate::html::html_segments(&entry.summary),
                                     );
+                                    (title, labels)
                                 },
                             );
                             // The right section is pinned to the row's right border:
@@ -264,12 +258,44 @@ impl App {
                                     }
                                 },
                             );
+                            // The row's height is the tallest section as laid out: the
+                            // cover (with its Open button below it on a feed row) or the
+                            // text column. Nothing is padded.
+                            mid.inner
                         });
-                        // The row's height is the tallest section as laid out: the
-                        // cover (with its Open button below it on a feed row), the
-                        // checkbox slot, or the text column. Nothing is padded.
-                    });
-                if row.response.hovered() && ui.rect_contains_pointer(row.response.rect) {
+                        text.inner
+                    },
+                );
+                // The band this frame paints is the strip the next frame makes clickable:
+                // its top is the strip's top, and its bottom is the strip's bottom,
+                // extended to the content's bottom plus the inset when the content is
+                // taller than the strip. Padding the top as well would lift the band 6px
+                // over the row above and cover that row's selection frame.
+                let band = egui::Rect::from_min_max(
+                    strip.min,
+                    egui::pos2(strip.max.x, strip.max.y.max(row.response.rect.max.y + pad)),
+                );
+                // The scope consumed only the content's height, so step the cursor down to
+                // the band's bottom: the next row must start below this band, not inside
+                // its padding.
+                let remain = band.max.y - ui.cursor().min.y;
+                if remain > 0.0 {
+                    ui.allocate_space(egui::Vec2::new(0.0, remain));
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(row_id, band));
+                // The row toggles on a press anywhere in it: the strip under the cover and
+                // the gaps takes the click, the title and summary labels take their own
+                // click (they are selectable for drag-to-select text), and a label click
+                // counts as a press on the row too.
+                let text_clicked = row.inner.0.clicked() || row.inner.1.iter().any(|r| r.clicked());
+                if row_resp.clicked() || text_clicked {
+                    if selected {
+                        self.selected_books.retain(|x| *x != i);
+                    } else {
+                        self.selected_books.push(i);
+                    }
+                }
+                if row_resp.hovered() && ui.rect_contains_pointer(row_resp.rect) {
                     // Repaint as the pointer leaves, so the tint clears.
                     ui.ctx().request_repaint();
                     self.hovered_book = Some(i);

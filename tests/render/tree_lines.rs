@@ -25,7 +25,7 @@ fn tree_trunks_center_under_their_parent_boxes() {
     click(
         &ctx,
         &mut app,
-        egui::Pos2::new(books.x - 17.0, books.y + bs.y / 2.0),
+        egui::Pos2::new(books.x - 21.0, books.y + bs.y / 2.0),
     );
     assert_eq!(
         recv_cmd(&mut rx),
@@ -48,7 +48,7 @@ fn tree_trunks_center_under_their_parent_boxes() {
 
     // Below the root row, every trunk dot sits on the root row's +/- box centre.
     let root_mid = root.y + rs.y / 2.0;
-    let root_trunk = root.x - 11.0;
+    let root_trunk = root.x - 15.0;
     let books_mid = books.y + bs.y / 2.0;
     let series_mid = series.y + ss.y / 2.0;
     // Vertical trunk dots only: the horizontal stub into a row sits exactly at that
@@ -74,8 +74,8 @@ fn tree_trunks_center_under_their_parent_boxes() {
     );
 
     // Series' own +/- box is centred on the trunk column that runs down from Books,
-    // and its name sits 4px right of the box.
-    let books_trunk = books.x - 11.0;
+    // and its name sits 8px right of the box.
+    let books_trunk = books.x - 15.0;
     assert!(
         dots.iter()
             .any(|p| (p.y - series_mid).abs() < 12.0 && (p.x - books_trunk).abs() < 0.6),
@@ -128,10 +128,10 @@ fn tree_trunks_center_under_their_parent_boxes() {
     // the trunk column that runs down to its children; a child level is one indent
     // (18px) right of its parent's box centre.
     assert!(
-        (box_rect.center().x - (series.x - 11.0)).abs() < 0.6,
+        (box_rect.center().x - (series.x - 15.0)).abs() < 0.6,
         "the +/- box centre {} is not on its trunk column ({})",
         box_rect.center().x,
-        series.x - 11.0
+        series.x - 15.0
     );
     assert!(
         (box_rect.center().x - (books_trunk + 18.0)).abs() < 0.6,
@@ -141,7 +141,7 @@ fn tree_trunks_center_under_their_parent_boxes() {
     );
     let gap = series.x - box_rect.right();
     assert!(
-        (gap - 4.0).abs() < 0.6,
+        (gap - 8.0).abs() < 0.6,
         "the +/- box and the folder name are {gap}px apart"
     );
     // The box is a square, and the + glyph is drawn inside it: a horizontal arm
@@ -210,7 +210,7 @@ fn trunk_columns_survive_their_last_child_rows() {
     let out = render(&ctx, &mut app, 2);
     let (root, _rs) = text_pos(&out, "/").expect("root row painted");
     let (p, s) = text_pos(&out, "Alpha").expect("Alpha row painted");
-    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 15.0, p.y + s.y / 2.0));
     assert_eq!(
         recv_cmd(&mut rx),
         Cmd::DeviceList("/Alpha".to_string()),
@@ -220,7 +220,7 @@ fn trunk_columns_survive_their_last_child_rows() {
     // that shows the expanded tree.
     let out = render(&ctx, &mut app, 3);
     let (p, s) = text_pos(&out, "Beta").expect("Beta row painted");
-    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 15.0, p.y + s.y / 2.0));
     assert_eq!(
         recv_cmd(&mut rx),
         Cmd::DeviceList("/Beta".to_string()),
@@ -240,7 +240,7 @@ fn trunk_columns_survive_their_last_child_rows() {
     // The root's trunk runs through Alpha's subtree (Alpha is not the root's last
     // child), ends at Beta - the root's last immediate child - and draws nothing
     // below it.
-    let root_trunk = root.x - 11.0;
+    let root_trunk = root.x - 15.0;
     for name in ["Alpha", "x.epub", "y.epub"] {
         let (p, s) = text_pos(&out, name).expect("{name} row painted");
         let mid = p.y + s.y / 2.0;
@@ -269,7 +269,7 @@ fn trunk_columns_survive_their_last_child_rows() {
     // Each expanded folder's trunk reaches its last child row, and the child rows
     // carry both columns: the root trunk and their own parent's.
     let alpha = text_pos(&out, "Alpha").expect("Alpha row painted");
-    let alpha_trunk = alpha.0.x - 11.0;
+    let alpha_trunk = alpha.0.x - 15.0;
     for name in ["x.epub", "y.epub"] {
         let (p, s) = text_pos(&out, name).expect("{name} row painted");
         let mid = p.y + s.y / 2.0;
@@ -280,7 +280,7 @@ fn trunk_columns_survive_their_last_child_rows() {
         );
     }
     let beta = text_pos(&out, "Beta").expect("Beta row painted");
-    let beta_trunk = beta.0.x - 11.0;
+    let beta_trunk = beta.0.x - 15.0;
     let z = text_pos(&out, "z.epub").expect("z.epub row painted");
     let z_mid = z.0.y + z.1.y / 2.0;
     assert!(
@@ -318,12 +318,12 @@ fn trunk_stops_at_the_last_child_row() {
     let out = render(&ctx, &mut app, 2);
     let (root, _rs) = text_pos(&out, "/").expect("root row painted");
     let (p, s) = text_pos(&out, "Alpha").expect("Alpha row painted");
-    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 15.0, p.y + s.y / 2.0));
     assert_eq!(recv_cmd(&mut rx), Cmd::DeviceList("/Alpha".to_string()));
     // Alpha expanding shifts Beta's row down.
     let out = render(&ctx, &mut app, 3);
     let (p, s) = text_pos(&out, "Beta").expect("Beta row painted");
-    click(&ctx, &mut app, egui::Pos2::new(p.x - 11.0, p.y + s.y / 2.0));
+    click(&ctx, &mut app, egui::Pos2::new(p.x - 15.0, p.y + s.y / 2.0));
     assert_eq!(recv_cmd(&mut rx), Cmd::DeviceList("/Beta".to_string()));
     let out = render(&ctx, &mut app, 3);
 
@@ -336,8 +336,8 @@ fn trunk_stops_at_the_last_child_row() {
         })
         .collect();
 
-    let root_trunk = root.x - 11.0;
-    let alpha_trunk = text_pos(&out, "Alpha").expect("Alpha row painted").0.x - 11.0;
+    let root_trunk = root.x - 15.0;
+    let alpha_trunk = text_pos(&out, "Alpha").expect("Alpha row painted").0.x - 15.0;
 
     // Alpha's trunk ends at its last child, y.epub.
     let (yl, ys) = text_pos(&out, "y.epub").expect("y.epub row painted");
@@ -394,7 +394,7 @@ fn trunk_stops_at_the_last_child_row() {
         );
     }
     // Beta's own trunk reaches its last child, z.epub, and ends there.
-    let beta_trunk = beta.x - 11.0;
+    let beta_trunk = beta.x - 15.0;
     let (z, zs) = text_pos(&out, "z.epub").expect("z.epub row painted");
     let z_mid = z.y + zs.y / 2.0;
     let in_z: Vec<f32> = dots

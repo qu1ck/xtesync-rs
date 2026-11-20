@@ -8,4 +8,5 @@ mod events;
 mod layout;
 mod modals;
 mod paging;
+mod selection;
 mod tree_lines;

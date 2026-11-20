@@ -4,11 +4,15 @@
 pub mod buttons;
 pub mod modal;
 pub mod nav_menu;
+pub mod selection;
 pub mod text_field;
 
 pub use buttons::{small_button, small_secondary};
 pub use modal::{ModalAction, ModalOutcome, ModalSpec, modal};
 pub use nav_menu::nav_menu;
+pub use selection::{
+    ROW_HEIGHT, ROW_PADDING, ROW_RADIUS, paint_row, row_fill, row_stroke, selection_blue,
+};
 pub use text_field::TextField;
 
 /// The height of a row of armas small buttons (32px) plus its spacing, reserved at the

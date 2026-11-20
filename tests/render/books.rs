@@ -453,7 +453,7 @@ fn escaped_markup_paints_words_not_tags() {
 }
 
 #[test]
-fn cover_row_places_box_centered_title_bigger_and_middle_span() {
+fn cover_row_places_title_first_cover_right_and_middle_span() {
     use egui::epaint::Shape;
 
     let mut app = app();
@@ -507,7 +507,6 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
 
     let ctx = egui::Context::default();
     let mut covers: Vec<egui::Rect> = Vec::new();
-    let mut boxes: Vec<egui::Rect> = Vec::new();
     let mut rects: Vec<egui::Rect> = Vec::new();
     let mut texts: Vec<(egui::Rect, String, f32)> = Vec::new();
     for i in 0..2 {
@@ -524,7 +523,6 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
         };
         let out = ctx.run(input, |ctx| app.render(ctx));
         covers.clear();
-        boxes.clear();
         rects.clear();
         texts.clear();
         for c in &out.shapes {
@@ -533,12 +531,6 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
                     rects.push(r.rect);
                     if r.rect.size() == egui::Vec2::new(179.0, 250.0) {
                         covers.push(r.rect);
-                    }
-                    // 14x14 tick boxes in the book panel (x band 0..585); the device
-                    // pane's tree paints its own 14x14 +/- boxes right of x=850, and the
-                    // staging panel between them paints none.
-                    if r.rect.size() == egui::Vec2::new(14.0, 14.0) && r.rect.max.x <= 585.0 {
-                        boxes.push(r.rect);
                     }
                 }
                 Shape::Text(t) => {
@@ -553,7 +545,15 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
         }
     }
     assert_eq!(covers.len(), 2, "both rows paint the 179x250 cover");
-    assert_eq!(boxes.len(), 2, "both rows paint the tick box");
+    // The book rows have no tick box: the whole row is the selection toggle, so no
+    // 14x14 box is painted inside the book pane (the device tree paints its own +/-
+    // boxes right of x=850).
+    assert!(
+        !rects
+            .iter()
+            .any(|r| r.size() == egui::Vec2::new(14.0, 14.0) && r.max.x <= 585.0),
+        "no checkbox is painted in the book pane: {rects:?}"
+    );
     // The row frame spans the whole book pane; its right border is the target.
     let row = rects
         .iter()
@@ -568,17 +568,14 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
             cover.max.x,
             row.max.x
         );
-        // The middle section grows to fill the gap between the box and the cover.
-        let tick = boxes
-            .iter()
-            .find(|b| {
-                b.max.x <= cover.min.x && b.center().y > cover.min.y && b.center().y < cover.max.y
-            })
-            .expect("the box centered against this cover");
-        let span = cover.min.x - tick.max.x;
+        // The middle section runs from the row's inner left edge to the cover: the text
+        // column takes every pixel the cover leaves, less the row's 6 px inner margin,
+        // its 1.5 px stroke, and the section spacing.
+        let span = cover.min.x - (row.min.x + 6.0);
         assert!(
-            span > row.width() - 179.0 - 44.0,
-            "the middle section takes all the space between the box and the cover, span {span}"
+            span > row.width() - 179.0 - 16.0,
+            "the middle section takes all the space from the row start to the cover, span {span} of row {:?}",
+            row
         );
         // Book rows lost their per-row download button; the staging panel has it.
         assert!(
@@ -588,7 +585,7 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
             "no book row paints a download button in the pane: {texts:?}"
         );
     }
-    // The title renders bigger than body text.
+    // The title renders bigger than body text, at the row's inner left edge.
     let title = texts
         .iter()
         .find(|(_, t, _)| t.starts_with("Dune - Frank Herbert"))
@@ -597,6 +594,12 @@ fn cover_row_places_box_centered_title_bigger_and_middle_span() {
         title.2 > 14.0,
         "the title font is enlarged, got {}",
         title.2
+    );
+    assert!(
+        (title.0.min.x - (row.min.x + 6.0)).abs() < 2.0,
+        "the title starts where the checkbox used to be: title x={}, row x={}",
+        title.0.min.x,
+        row.min.x
     );
     // Every word of the description is laid out, not truncated.
     let all: String = texts
@@ -701,15 +704,16 @@ fn rows_are_only_as_tall_as_their_content() {
 
     // Row 1 is the book row: an acquisition link, so its right section is the cover.
     let (book_cover, book_frame) = (covers[0], frames[0]);
+    let pad = f32::from(xtesync::ui::ROW_PADDING);
     assert!(
-        book_cover.min.y - book_frame.min.y >= 4.0 - 0.01,
+        book_cover.min.y - book_frame.min.y >= pad - 0.01,
         "the cover starts at the row's inner top: frame y={}, cover y={}",
         book_frame.min.y,
         book_cover.min.y
     );
     assert!(
-        book_frame.max.y - book_cover.max.y <= 4.0 + 0.01,
-        "the row ends 4px below the cover, no strip: frame y={}, cover y={}",
+        book_frame.max.y - book_cover.max.y <= pad + 0.01,
+        "the row ends at the padding below the cover, no strip: frame y={}, cover y={}",
         book_frame.max.y,
         book_cover.max.y
     );
@@ -719,7 +723,7 @@ fn rows_are_only_as_tall_as_their_content() {
         .find(|(_, t)| t.contains("cowboy"))
         .expect("the summary is painted");
     assert!(
-        summary.0.max.y <= book_frame.max.y - 4.0 + 0.01,
+        summary.0.max.y <= book_frame.max.y - pad + 0.01,
         "the text stays inside the row: text y={}, frame y={}",
         summary.0.max.y,
         book_frame.max.y
@@ -739,8 +743,8 @@ fn rows_are_only_as_tall_as_their_content() {
         .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .expect("the Open button frame below the cover");
     assert!(
-        feed_frame.max.y - button.max.y <= 4.0 + 0.01,
-        "the row ends 4px below the Open button, no strip: frame y={}, button y={}",
+        feed_frame.max.y - button.max.y <= pad + 0.01,
+        "the row ends at the padding below the Open button, no strip: frame y={}, button y={}",
         feed_frame.max.y,
         button.max.y
     );
@@ -841,13 +845,8 @@ fn hovering_a_book_row_tints_its_background() {
     use armas::theme::Theme;
     use egui::epaint::Shape;
 
-    // The tint the pane computes: the background blended 8% toward white.
-    let bg = Theme::dark().colors.background;
-    let expected = armas::color::lerp_color(
-        egui::Color32::from_rgb(bg[0], bg[1], bg[2]),
-        egui::Color32::WHITE,
-        0.08,
-    );
+    // The tint the pane computes: `row_fill` for a hovered, unselected row.
+    let expected = xtesync::ui::selection::row_fill(&Theme::dark(), false, true);
 
     let mut app = app();
     app.apply_event(Ev::Feed {
@@ -880,7 +879,9 @@ fn hovering_a_book_row_tints_its_background() {
             })
             .collect::<Vec<_>>()
     };
-    let out1 = render(&ctx, &mut app, 1);
+    // Two frames: the first lays the rows out and registers their bands, the second
+    // paints the bands it just measured.
+    let out1 = render(&ctx, &mut app, 2);
 
     let rows: Vec<egui::Rect> = fills(&out1).iter().map(|(r, _)| *r).collect();
     assert_eq!(rows.len(), 2, "both book rows paint their frame");
@@ -917,6 +918,96 @@ fn hovering_a_book_row_tints_its_background() {
     assert_eq!(
         clear, 1,
         "the row under the pointer tints, the other stays clear"
+    );
+    // Paint order: the tint must be appended before the row's text, so the shade sits
+    // behind the content, not over it.
+    let band_idx = out3
+        .shapes
+        .iter()
+        .position(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == expected))
+        .expect("the hover shade is painted");
+    let text_idx = out3
+        .shapes
+        .iter()
+        .position(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text.contains("The Hobbit")),
+        )
+        .expect("the hovered row's title is painted");
+    assert!(
+        band_idx < text_idx,
+        "the hover shade paints over the row's text: band shape #{band_idx}, title shape #{text_idx}"
+    );
+}
+
+#[test]
+fn clicking_a_book_row_ticks_it_and_the_open_button_does_not() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    // A container row: the Open button opens its sub-feed, and the rest of the row is
+    // the selection toggle.
+    let mut entry = book("Dune", "Frank Herbert");
+    entry.links = vec![Link {
+        rel: "subsection".to_string(),
+        href: "http://opds.local/shelf/2".to_string(),
+        mime: "application/atom+xml;profile=opds-catalog;kind=acquisition".to_string(),
+        title: String::new(),
+    }];
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![entry],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+
+    // The row's own area is the toggle: one press ticks it.
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Dune - Frank Herbert").expect("title painted"),
+    );
+    assert_eq!(
+        app.selected_books,
+        vec![0],
+        "the row's text area toggles its selection"
+    );
+
+    // The Open button keeps its own click: the feed opens and the tick stays.
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Open").expect("Open painted"),
+    );
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/shelf/2");
+            assert_eq!(title, "Dune");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+    assert_eq!(
+        app.selected_books,
+        vec![0],
+        "the Open press inside the row is not a toggle"
+    );
+
+    // The same press on the row clears the tick.
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Dune - Frank Herbert").expect("title painted"),
+    );
+    assert!(
+        app.selected_books.is_empty(),
+        "the row toggles off on the second press"
     );
 }
 

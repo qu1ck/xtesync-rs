@@ -5,7 +5,10 @@ use egui::Ui;
 use crate::html::{Run, Seg};
 
 /// Paints the segments: paragraphs flow as labelled runs, links are egui hyperlinks.
-pub fn render_segments(ui: &mut Ui, segs: &[Seg]) {
+/// Returns the label responses (not the links, which open their URL on click), so the
+/// row can treat a press on its text as a press on the row.
+pub fn render_segments(ui: &mut Ui, segs: &[Seg]) -> Vec<egui::Response> {
+    let mut labels: Vec<egui::Response> = Vec::new();
     for para in paragraphs(segs) {
         ui.horizontal_wrapped(|ui| {
             for run in para {
@@ -20,12 +23,18 @@ pub fn render_segments(ui: &mut Ui, segs: &[Seg]) {
                     rich = rich.italics();
                 }
                 match run.link {
-                    Some(url) => ui.hyperlink_to(rich, url),
-                    None => ui.label(rich),
-                };
+                    Some(url) => {
+                        ui.hyperlink_to(rich, url);
+                    }
+                    // Selectable: a press-drag over the row's text selects the text
+                    // instead of scrolling the list, and the row treats the label's
+                    // click as a click on the row.
+                    None => labels.push(ui.add(egui::Label::new(rich))),
+                }
             }
         });
     }
+    labels
 }
 
 /// Groups runs into paragraphs; the empty text markers were consumed as breaks.

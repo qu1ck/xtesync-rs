@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 const ITEM_GAP: f32 = 0.0;
 const ITEM_PADDING_X: f32 = 8.0;
-const CORNER_RADIUS: f32 = 4.0;
 const INDENT_WIDTH: f32 = BOX_SIZE + BOX_GAP;
 /// The +/- box column, left of every folder row; files reserve the same width so
 /// their names line up with folder names.
@@ -396,23 +395,13 @@ impl TreeView {
             let (rect, response) =
                 ui.allocate_exact_size(Vec2::new(item_width, self.item_height), Sense::click());
             let hovered = response.hovered();
+            crate::ui::paint_row(ui, rect, params.theme, is_selected, hovered);
 
-            if is_selected || hovered {
-                let color = if is_selected {
-                    params.theme.accent()
-                } else {
-                    params.theme.accent().gamma_multiply(0.3)
-                };
-                ui.painter().rect_filled(rect, CORNER_RADIUS, color);
-            }
+            let text_color = params.theme.foreground();
 
-            let text_color = if is_selected {
-                params.theme.accent_foreground()
-            } else {
-                params.theme.foreground()
-            };
-
-            let x = rect.left() + 2.0;
+            // Inset by the shared padding so the name clears the selection frame, ticked
+            // or not; the row band's height leaves the same gap above and below.
+            let x = rect.left() + f32::from(crate::ui::ROW_PADDING);
             ui.painter().text(
                 Pos2::new(x, rect.center().y),
                 Align2::LEFT_CENTER,

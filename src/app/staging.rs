@@ -1,6 +1,7 @@
 //! The staging panel: feed -> staging -> device chevrons, the staged list, and the
 //! clearing/ticking row.
 
+use armas::ext::ArmasContextExt;
 use egui::Ui;
 
 use crate::app::{App, Cmd};
@@ -28,11 +29,29 @@ impl App {
         });
         ui.add_space(6.0);
         let staged = self.staged.clone();
+        let theme = ui.ctx().armas_theme();
         ui::fill_list(ui, "staging_list", ui::ACTION_ROW_H, |ui| {
             for (i, f) in staged.iter().enumerate() {
                 let ticked = self.selected_staged.contains(&i);
                 let label = format!("{} ({} KiB)", f.name, f.size / 1024);
-                if ui.selectable_label(ticked, label).clicked() {
+                // A row is a full-width clickable strip painted with the pane's shared
+                // selection look, exactly like a device tree row.
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::Vec2::new(ui.available_width(), ui::ROW_HEIGHT),
+                    egui::Sense::click(),
+                );
+                ui::paint_row(ui, rect, &theme, ticked, resp.hovered());
+                ui.painter().text(
+                    // Inset by the shared padding on every side: the row band is
+                    // `ROW_HEIGHT` tall and the label sits centered in it, so the text
+                    // clears the selection frame whether the row is ticked or not.
+                    egui::pos2(rect.left() + f32::from(ui::ROW_PADDING), rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &label,
+                    egui::FontId::proportional(13.0),
+                    theme.foreground(),
+                );
+                if resp.clicked() {
                     if ticked {
                         self.selected_staged.retain(|x| *x != i);
                     } else {
