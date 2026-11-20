@@ -302,7 +302,7 @@ impl App {
                 title: "Conversion summary".to_string(),
                 size: DialogSize::Custom(560.0),
                 primary: "Close",
-                opened: self.frame,
+                opened: self.summary_opened_frame,
                 frame: self.frame,
             },
             |ui, max_h| {

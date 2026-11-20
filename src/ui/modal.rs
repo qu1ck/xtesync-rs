@@ -50,12 +50,12 @@ const MIN_BODY_H: f32 = 40.0;
 /// The card is `closable`, so arms' own close ✕ sits in the header row's right corner,
 /// and `closed` reports the ✕, Escape, and the backdrop. The backdrop is a screen-sized
 /// click target, so the app filters the two cases arms cannot tell apart: the click that
-/// opened the modal (`frame > opened + 1`), and a press inside the card that hits no
-/// widget and falls through to the backdrop (`backdrop_clicked` with the press point
-/// inside the card keeps the modal open). The backdrop close counts only on the press
-/// frame: the opening click's release lands in a later frame, when `pressed` is already
-/// false, so a press-gated backdrop close ignores it, and a real outside click closes
-/// on its press.
+/// opened the modal, and a press inside the card that hits no widget and falls through to
+/// the backdrop (`backdrop_clicked` with the press point inside the card keeps the modal
+/// open). A real click registers on its release frame, where `primary_pressed` is
+/// already false, so the frame the press landed in is remembered in egui data: the
+/// backdrop closes on the release, only for a press that happened after the modal
+/// opened, which rules out the opening click's own release.
 pub fn modal(
     ctx: &egui::Context,
     spec: ModalSpec<'_>,
@@ -96,6 +96,22 @@ pub fn modal(
         });
     });
     ctx.data_mut(|d| d.insert_temp(state_id, natural));
+    // arms' backdrop is a movable `Area`, and egui sends any `Area` it touches — pressed,
+    // clicked, or newly visible in this frame — to the top of the layer order. The
+    // backdrop is screen-sized, so the opening, closing, and reopening frames all put it
+    // above the card, and after one close/reopen cycle every click inside the card lands
+    // on the backdrop: no field focus, no footer buttons. Registering the card as a
+    // sublayer of the backdrop reorders them in `Areas::end_pass` every frame, whatever
+    // the to-top flags did, so the card stays the frontmost layer over the backdrop.
+    let backdrop_layer = egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new(spec.id).with("dialog_backdrop"),
+    );
+    let card_layer = egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new(spec.id).with("dialog_content"),
+    );
+    ctx.memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, card_layer));
     let card = resp.response.rect;
     let (press, pressed, esc) = ctx.input(|i| {
         (
@@ -104,12 +120,24 @@ pub fn modal(
             i.key_pressed(egui::Key::Escape),
         )
     });
-    // arms' `closed` on the ✕ or Escape never reports the backdrop; the backdrop close
-    // is a press outside the card, in this frame.
-    let backdrop_close = resp.backdrop_clicked && pressed && !card.contains(press);
+    // The frame the last primary press landed in: arms' backdrop `clicked` fires on the
+    // release frame, where `primary_pressed` is already false, so the press has to be
+    // remembered across the two frames.
+    let press_frame_id = egui::Id::new(spec.id).with("press_frame");
+    if pressed {
+        ctx.data_mut(|d| d.insert_temp::<usize>(press_frame_id, spec.frame));
+    }
+    let press_frame = ctx
+        .data(|d| d.get_temp::<usize>(press_frame_id))
+        .unwrap_or(0);
+    // arms' `closed` on the ✕ or Escape never reports the backdrop; the backdrop close is
+    // a click released outside the card whose press landed after the modal opened, which
+    // rules out the opening click's release.
+    let backdrop_close =
+        resp.backdrop_clicked && press_frame > spec.opened && !card.contains(press);
     ModalOutcome {
         action,
-        close: spec.frame > spec.opened + 1
+        close: spec.frame > spec.opened
             && (esc || (resp.closed && !resp.backdrop_clicked) || backdrop_close),
     }
 }

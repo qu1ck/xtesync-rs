@@ -148,6 +148,9 @@ pub struct App {
     pub summary: Vec<(String, crate::epub::BookReport)>,
     /// Opens the conversion summary modal; cleared when it closes.
     pub summary_open: bool,
+    /// The frame the summary opened on; the backdrop close counts only a press that
+    /// landed after it, so an in-flight click's release never dismisses the summary.
+    pub summary_opened_frame: usize,
     /// The conversion progress popup: active from the Convert click until the batch
     /// answers, the text of the last step the worker reported, the overall fraction,
     /// and the frame the popup opened on.
@@ -213,6 +216,7 @@ impl App {
             quit_after: None,
             summary: Vec::new(),
             summary_open: false,
+            summary_opened_frame: 0,
             convert_active: false,
             convert_text: String::new(),
             convert_fraction: 0.0,
@@ -410,6 +414,7 @@ impl App {
             Ev::Converted { reports, msg } => {
                 self.summary = reports;
                 self.summary_open = true;
+                self.summary_opened_frame = self.frame;
                 self.convert_active = false;
                 self.status_line = msg.clone();
                 self.busy = false;

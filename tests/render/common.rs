@@ -290,6 +290,40 @@ pub fn click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
     let _ = ctx.run(events, |ctx| app.render(ctx));
 }
 
+/// One frame with the primary button pressed at `pos`, no release: the press frame a
+/// real mouse click runs in, before egui registers the click.
+pub fn press(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+    let mut down = RawInput::default();
+    down.events.push(egui::Event::PointerMoved(pos));
+    down.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    let _ = ctx.run(down, |ctx| app.render(ctx));
+}
+
+/// The release frame, one frame after the press, then a frame with no events.
+pub fn release(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+    let mut up = RawInput::default();
+    up.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    let _ = ctx.run(up, |ctx| app.render(ctx));
+    let _ = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+}
+
+/// A click as the window manager delivers it: press and release in separate frames, so
+/// `Response::clicked` lands on the release frame with `primary_pressed` already false.
+pub fn real_click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+    press(ctx, app, pos);
+    release(ctx, app, pos);
+}
+
 /// The app's close ✕ rect. `draw_close` paints two 1.5 px segments shrunk a quarter of
 /// the rect's width (4 px for the 16 px icon) inside the rect it is handed, so the icon's
 /// bounding box expands 4 px back to the hit rect. Only short segments inside the card's

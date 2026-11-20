@@ -151,6 +151,161 @@ fn clicking_a_field_inside_the_modal_keeps_it_open() {
     assert!(!app.settings_open, "a click outside the modal closes it");
 }
 
+/// The window manager delivers press and release in separate frames, so `clicked`
+/// lands on the release frame, where `primary_pressed` is already false. The backdrop
+/// close must fire there, not on the press.
+#[test]
+fn a_split_press_and_release_outside_the_modal_closes_it() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Settings").expect("top bar Settings painted"),
+    );
+    assert!(app.settings_open, "the top bar button opens the modal");
+    // Settle the content-sized card, so the outside point is measured against it.
+    let out = render(&ctx, &mut app, 4);
+    let card = card_rect(&out);
+    let outside = egui::pos2(card.left() - 40.0, card.center().y);
+    assert!(!card.contains(outside), "the point is outside the card");
+    real_click(&ctx, &mut app, outside);
+    assert!(
+        !app.settings_open,
+        "the press frame alone must not keep the modal open"
+    );
+}
+
+/// Closing the modal on the backdrop sends arms' screen-sized backdrop above the card
+/// in egui's layer order, so every click in the reopened card landed on the backdrop.
+/// A full close/reopen cycle through the backdrop keeps the field, a checkbox, and the
+/// footer clickable.
+#[test]
+fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Settings").expect("top bar Settings painted"),
+    );
+    assert!(app.settings_open, "the modal opened");
+    let out = render(&ctx, &mut app, 4);
+    let card = card_rect(&out);
+    real_click(
+        &ctx,
+        &mut app,
+        egui::pos2(card.left() - 40.0, card.center().y),
+    );
+    assert!(!app.settings_open, "the outside click closed the modal");
+
+    // The top bar button still works, and the reopened card takes clicks.
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Settings").expect("top bar Settings painted again"),
+    );
+    assert!(app.settings_open, "the modal reopened");
+    app.settings_draft.opds.base_url = String::new();
+    let out = render(&ctx, &mut app, 4);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "http://host:6060/api/v1/opds").expect("placeholder painted"),
+    );
+    type_text(&ctx, &mut app, "abc");
+    assert_eq!(
+        app.settings_draft.opds.base_url, "abc",
+        "typing lands in the reopened field"
+    );
+
+    // The tab strip, a checkbox on the Conversion tab, and the footer button.
+    let out = render(&ctx, &mut app, 1);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Conversion").expect("Conversion tab painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "grayscale").expect("grayscale checkbox painted"),
+    );
+    assert!(
+        !app.settings_draft.optimize.grayscale,
+        "the checkbox toggled in the reopened card"
+    );
+    let out = render(&ctx, &mut app, 1);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("footer Save painted"),
+    );
+    assert!(!app.settings_open, "the footer closes the modal");
+    assert_eq!(
+        app.cfg.opds.base_url, "abc",
+        "Save applied what the reopened card edited"
+    );
+    assert!(!app.cfg.optimize.grayscale, "Save applied the checkbox");
+}
+
+/// The press inside the card hits no widget and falls through to the backdrop; the card
+/// filter must hold with split press and release, and the field must still take focus.
+#[test]
+fn a_split_click_inside_the_card_keeps_the_modal_open() {
+    let mut app = app();
+    app.settings_open = true;
+    app.settings_draft.opds.base_url = String::new();
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    let at =
+        text_center(&out, "http://host:6060/api/v1/opds").expect("base_url placeholder painted");
+    press(&ctx, &mut app, at);
+    release(&ctx, &mut app, at);
+    assert!(
+        app.settings_open,
+        "a press inside the card is not a backdrop close"
+    );
+    type_text(&ctx, &mut app, "xy");
+    assert_eq!(
+        app.settings_draft.opds.base_url, "xy",
+        "the split click focused the field"
+    );
+}
+
+/// The folder prompt shares the same shell, so its backdrop close must also land on the
+/// release frame; closing it sends nothing.
+#[test]
+fn a_split_press_and_release_outside_the_folder_prompt_closes_it() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    device_root(&mut app);
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    real_click(
+        &ctx,
+        &mut app,
+        text_center(&out, "New folder").expect("new folder button painted"),
+    );
+    assert!(app.new_folder_open, "the prompt opened");
+    let out = render(&ctx, &mut app, 3);
+    let card = card_rect(&out);
+    let outside = egui::pos2(card.left() - 30.0, card.center().y);
+    assert!(!card.contains(outside), "the point is outside the card");
+    real_click(&ctx, &mut app, outside);
+    assert!(
+        !app.new_folder_open,
+        "the release outside the card closes the prompt"
+    );
+    assert!(rx.try_recv().is_err(), "closing the prompt sends nothing");
+}
+
 #[test]
 fn clicking_the_close_x_closes_the_settings_modal() {
     let mut app = app();
@@ -641,6 +796,31 @@ fn converted_event_opens_the_summary_modal() {
         text_center(&out, "Close").expect("Close button painted"),
     );
     assert!(!app.summary_open, "Close dismisses the summary");
+}
+
+/// The summary opens from a worker event with no click of its own, so its opening frame
+/// is recorded; a real outside click, delivered press frame then release frame, closes
+/// it.
+#[test]
+fn a_split_press_and_release_outside_the_summary_closes_it() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.apply_event(Ev::Converted {
+        reports: vec![("A.epub".to_string(), xtesync::epub::BookReport::default())],
+        msg: "converted 1 books".to_string(),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    let card = card_rect(&out);
+    let outside = egui::pos2(card.left() - 30.0, card.center().y);
+    assert!(!card.contains(outside), "the point is outside the card");
+    real_click(&ctx, &mut app, outside);
+    assert!(
+        !app.summary_open,
+        "the release outside the card closes the summary"
+    );
 }
 
 #[test]
