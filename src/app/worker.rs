@@ -596,9 +596,10 @@ async fn run(
         Cmd::RefreshDevice => {
             match resolve_device(cfg, targets, std::time::Duration::from_millis(1500)).await {
                 Ok(r) => {
-                    // The device's web server listens on the advertised ws_port, not
-                    // the default HTTP port.
-                    let base = format!("{}:{}", r.host, r.ws_port);
+                    // The device web server answers on the HTTP port: 80 for a real device,
+                    // the port a mock reply reports after MOCK_MARKER. The websocket port in
+                    // the reply is never part of the base.
+                    let base = format!("{}:{}", r.host, r.http_port);
                     match DeviceClient::new(&base) {
                         Ok(client) => {
                             state.client = Some(client);

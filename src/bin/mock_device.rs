@@ -24,16 +24,23 @@ async fn main() -> Result<()> {
     std::fs::write(root.join(".crosspoint/wifi.json"), "{}").context("writing credential store")?;
 
     let hostname = flag(&args, "--hostname").unwrap_or_else(|| "mockcrosspoint".to_string());
+    // The discovery reply advertises `--ws-port`, the websocket upload port, exactly as a
+    // real device does. A real device's web server is always on port 80, so the mock
+    // binds `--addr`:`--http-port` with `--http-port` defaulting to 80; the override is
+    // for a non-root manual run that cannot bind 80.
     let ws_port: u16 = match flag(&args, "--ws-port") {
         Some(s) => s.parse().context("--ws-port must be a number")?,
         None => 81,
     };
+    let http_port: u16 = match flag(&args, "--http-port") {
+        Some(s) => s.parse().context("--http-port must be a number")?,
+        None => 80,
+    };
     let show_hidden = args.iter().any(|a| a == "--show-hidden");
     // --addr is the interface the mock serves HTTP on, for manual tests against a
-    // real app on the LAN. HTTP binds to `--addr`:`--ws-port` (the port the
-    // discovery reply advertises). UDP always binds the wildcard address: the
-    // kernel only delivers broadcast packets to sockets bound to 0.0.0.0, so
-    // binding the LAN address would leave discovery broadcasts unread.
+    // real app on the LAN. UDP always binds the wildcard address: the kernel only
+    // delivers broadcast packets to sockets bound to 0.0.0.0, so binding the LAN
+    // address would leave discovery broadcasts unread.
     let addr: IpAddr = match flag(&args, "--addr") {
         Some(s) => s.parse().context("--addr must be an IP address")?,
         None => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -44,14 +51,22 @@ async fn main() -> Result<()> {
     };
     let (http_bind, udp_bind) = if args.iter().any(|a| a == "--addr") {
         (
-            SocketAddr::new(addr, ws_port),
+            SocketAddr::new(addr, http_port),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), udp_port),
         )
     } else {
         (xtesync::mock::mock_bind(), xtesync::mock::mock_bind())
     };
 
-    let dev = start_mock_device(root.clone(), &hostname, show_hidden, http_bind, udp_bind).await?;
+    let dev = start_mock_device(
+        root.clone(),
+        &hostname,
+        show_hidden,
+        http_bind,
+        udp_bind,
+        ws_port,
+    )
+    .await?;
     println!(
         "mock device http={} udp={} hostname={hostname} ws_port={} root={}",
         dev.http_addr,

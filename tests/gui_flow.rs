@@ -13,8 +13,9 @@ use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 use xtesync::opds::{Entry, Link};
 
 /// Starts both mocks. Discovery targets are a dead loopback port, so the worker resolves
-/// `manual_host` (the mock's ephemeral HTTP address); discovery precedence is covered in
-/// `tests/discovery.rs`.
+/// `manual_host` (the mock's ephemeral HTTP address); discovery precedence and the HTTP
+/// port are covered in `tests/discovery.rs` and
+/// `discovered_device_lists_files_on_the_http_port`.
 async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("Books")).expect("Books");
@@ -28,6 +29,7 @@ async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
+        81,
     )
     .await
     .expect("mock device");
@@ -175,7 +177,7 @@ async fn gui_loads_the_catalog_and_the_device_folder() {
 }
 
 #[tokio::test]
-async fn discovered_device_lists_files_on_its_advertised_port() {
+async fn discovered_mock_lists_files_on_the_http_port_it_reports() {
     let tmp = TempDir::new().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("Books")).expect("Books");
     std::fs::write(tmp.path().join("Books/Existing.epub"), b"PKexisting").expect("Existing");
@@ -185,13 +187,15 @@ async fn discovered_device_lists_files_on_its_advertised_port() {
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
+        8135,
     )
     .await
     .expect("mock device");
-    // Discovery finds the mock; manual_host stays empty so the client must use the
-    // port the discovery reply advertises, the mock's bound HTTP port.
-    // The worker needs a usable OPDS config; the device side stays discovery-only
-    // (manual_host empty), so the client must use the advertised port.
+    // Discovery finds the mock and manual_host stays empty, so the base must be the reply
+    // IP plus the HTTP port the mock reports after the mockdevice marker. The websocket
+    // port (8135) is not the mock's HTTP port, so the status and listing only succeed if
+    // the reported port is used and the websocket port is not.
+    // The worker needs a usable OPDS config; the device side stays discovery-only.
     let srv = start_mock_opds(MockOpdsConfig {
         username: "mockuser".to_string(),
         password: "mockpass".to_string(),
@@ -211,14 +215,14 @@ async fn discovered_device_lists_files_on_its_advertised_port() {
     drain(&mut app, 20).await;
     assert!(
         app.device_status.is_some(),
-        "device status via the advertised port: {}",
+        "device status via the mock's reported HTTP port: {}",
         app.status_line
     );
     let names = names_in(&app, "/");
     assert_eq!(
         names,
         ["Books"],
-        "root listing via the discovered port: {}",
+        "root listing via the mock's reported HTTP port: {}",
         app.status_line
     );
 }

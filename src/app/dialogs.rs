@@ -58,7 +58,9 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             ui.label("Crosspoint device");
-                            ui.label("manual_host (discovery fallback)");
+                            ui.label(
+                                "manual_host (discovery fallback; device web server is on port 80)",
+                            );
                             Input::new("manual_host")
                                 .width(210.0)
                                 .show(ui, &mut d.device.manual_host);

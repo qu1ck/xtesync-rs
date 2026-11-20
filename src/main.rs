@@ -8,7 +8,7 @@ use std::time::Duration;
 use xtesync::app::{App, worker};
 use xtesync::config::{Config, OpdsConfig};
 use xtesync::device::DeviceClient;
-use xtesync::discovery::{DISCOVERY_PORT, broadcast_targets, discover};
+use xtesync::discovery::{DISCOVERY_PORT, Via, broadcast_targets, discover, resolve_device};
 use xtesync::flag;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 use xtesync::opds::OpdsClient;
@@ -91,10 +91,19 @@ async fn discover_cli() -> Result<()> {
     )
     .await?;
     for d in &found {
-        println!(
-            "discovered ip={} hostname={} ws_port={}",
-            d.ip, d.hostname, d.ws_port
-        );
+        match d.http_port {
+            Some(p) => println!(
+                "discovered mock ip={} hostname={} ws_port={} http_port={}",
+                d.ip, d.hostname, d.ws_port, p
+            ),
+            None => println!(
+                "discovered ip={} hostname={} ws_port={} (http port {})",
+                d.ip,
+                d.hostname,
+                d.ws_port,
+                xtesync::discovery::HTTP_PORT
+            ),
+        }
     }
     if found.is_empty() {
         println!(
@@ -110,12 +119,16 @@ async fn discover_cli() -> Result<()> {
 async fn smoke() -> Result<()> {
     let root = std::env::temp_dir().join("xtesync-smoke-sd");
     std::fs::create_dir_all(root.join("Books")).context("creating mock SD Books folder")?;
+    // The mock advertises a websocket upload port that is neither 80 nor its own HTTP
+    // port, so the smoke run proves discovery never turns that port into the HTTP base.
+    let ws_port: u16 = 8135;
     let dev = start_mock_device(
         root.clone(),
         "smokex4",
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
+        ws_port,
     )
     .await?;
     let targets = [SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
@@ -124,14 +137,35 @@ async fn smoke() -> Result<()> {
         .first()
         .context("no mock device answered UDP `hello`")?;
     println!(
-        "discovered {} at {} (ws_port {}), http {}",
-        device.hostname, device.ip, device.ws_port, dev.http_addr
+        "discovered {} at {} (ws_port {}, mock http_port {:?}), bound http {}",
+        device.hostname, device.ip, device.ws_port, device.http_port, dev.http_addr
     );
-    if device.hostname != "smokex4" || device.ws_port != dev.http_addr.port() {
+    if device.hostname != "smokex4"
+        || device.ws_port != ws_port
+        || device.http_port != Some(dev.http_addr.port())
+    {
         bail!("unexpected discovery reply: {device:?}");
     }
 
-    let client = DeviceClient::new(&dev.http_addr.to_string())?;
+    // The mock reports its bound HTTP port after MOCK_MARKER, so plain discovery reaches
+    // it; a real device, which reports no HTTP port, resolves to 80. The advertised
+    // websocket port must never become part of the base.
+    let r = resolve_device(&Config::default(), &targets, Duration::from_secs(2)).await?;
+    if r.host != "127.0.0.1"
+        || r.http_port != dev.http_addr.port()
+        || r.ws_port != Some(ws_port)
+        || r.via != Via::Discovery
+    {
+        bail!(
+            "discovery resolved HTTP to {}:{} (ws {:?} via {:?})",
+            r.host,
+            r.http_port,
+            r.ws_port,
+            r.via
+        );
+    }
+
+    let client = DeviceClient::new(&format!("{}:{}", r.host, r.http_port))?;
     let status = client.status().await?;
     println!(
         "device status: {} fw {} mode {}",

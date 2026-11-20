@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::device::FileEntry;
+use crate::discovery::MOCK_MARKER;
 use crate::mock::{query_pair, text_resp};
 
 #[derive(Debug, Clone)]
@@ -30,6 +31,9 @@ struct DeviceState {
     root: PathBuf,
     hostname: String,
     ws_port: u16,
+    /// The bound HTTP port, reported after MOCK_MARKER so a non-privileged mock is
+    /// reachable through discovery.
+    http_port: u16,
     show_hidden: bool,
 }
 
@@ -41,14 +45,16 @@ pub fn mock_bind() -> SocketAddr {
 
 /// Starts a mock device whose SD card lives in `root`. `http_addr` and `udp_addr`
 /// are the real bind addresses; a zero port means the OS picks an ephemeral one.
-/// The discovery reply advertises the bound HTTP port, as a real device advertises
-/// the port its web server listens on.
+/// `ws_port` is the websocket upload port the discovery reply advertises. The reply
+/// also carries [`MOCK_MARKER`] and the bound HTTP port, so discovery reaches a mock
+/// on a non-privileged port; a real device reports no HTTP port and is reached on 80.
 pub async fn start_mock_device(
     root: PathBuf,
     hostname: &str,
     show_hidden: bool,
     http_addr: SocketAddr,
     udp_addr: SocketAddr,
+    ws_port: u16,
 ) -> Result<MockDevice> {
     let listener = TcpListener::bind(http_addr)
         .await
@@ -59,11 +65,11 @@ pub async fn start_mock_device(
         .context("binding mock device UDP to {udp_addr}")?;
     let udp_addr = udp.local_addr().context("mock device UDP addr")?;
 
-    let ws_port = http_addr.port();
     let st = DeviceState {
         root,
         hostname: hostname.to_string(),
         ws_port,
+        http_port: http_addr.port(),
         show_hidden,
     };
     let udp_st = st.clone();
@@ -76,7 +82,10 @@ pub async fn start_mock_device(
                 Err(_) => break,
             };
             if &buf[..len] == b"hello" {
-                let reply = format!("crosspoint (on {});{}", udp_st.hostname, udp_st.ws_port);
+                let reply = format!(
+                    "crosspoint (on {});{};{};{}",
+                    udp_st.hostname, udp_st.ws_port, MOCK_MARKER, udp_st.http_port
+                );
                 tracing::debug!("mock device: hello from {from}, replying {reply}");
                 let _ = udp.send_to(reply.as_bytes(), from).await;
             } else {

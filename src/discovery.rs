@@ -2,6 +2,12 @@
 //!
 //! Reply format (from `docs/webserver-endpoints.md`):
 //! `crosspoint (on <hostname>);<websocket upload port>`
+//!
+//! A mock appends the [`MOCK_MARKER`] token and the HTTP port it is bound to, so a
+//! non-privileged mock is reachable: `crosspoint (on host);81;mockdevice;8080`.
+//!
+//! The port in the reply is the websocket upload port **only**. A real device's HTTP
+//! server is always on [`HTTP_PORT`] (80); nothing HTTP ever uses the reply port.
 
 use anyhow::{Context as _, Result, bail};
 use std::net::{IpAddr, SocketAddr};
@@ -11,6 +17,12 @@ use crate::config::Config;
 
 pub const DISCOVERY_PORT: u16 = 8134;
 pub const HELLO: &str = "hello";
+/// The device's HTTP server always listens on this port. The port a discovery reply
+/// carries is the websocket upload port; it is never an HTTP port.
+pub const HTTP_PORT: u16 = 80;
+/// A mock device appends this token to its reply, followed by the HTTP port its web
+/// server is bound to. A real device sends neither, and is reached on [`HTTP_PORT`].
+pub const MOCK_MARKER: &str = "mockdevice";
 
 /// How a device was located.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,30 +35,54 @@ pub enum Via {
 pub struct Discovered {
     /// Hostname the device reported.
     pub hostname: String,
-    /// WebSocket upload port from the reply (the HTTP server is port 80).
+    /// WebSocket upload port from the reply; the device's HTTP server is on [`HTTP_PORT`] (80).
     pub ws_port: u16,
-    /// IP the reply came from — the address to talk HTTP to.
+    /// The mock's bound HTTP port, reported after [`MOCK_MARKER`]. None for a real
+    /// device, which is reached on [`HTTP_PORT`].
+    pub http_port: Option<u16>,
+    /// IP the reply came from — the HTTP host.
     pub ip: IpAddr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
+    /// Host the device HTTP server answers on: the IP the reply came from, or
+    /// `manual_host`'s host.
     pub host: String,
-    pub ws_port: u16,
+    /// HTTP port to talk to. [`HTTP_PORT`] in production; `manual_host`'s explicit
+    /// `host:port` overrides it, and tests inject the mock's ephemeral port.
+    pub http_port: u16,
+    /// Websocket upload port from the discovery reply, informational. None for a
+    /// manual host, which carries no reply.
+    pub ws_port: Option<u16>,
     pub via: Via,
 }
 
-/// Parses `crosspoint (on hostname);81`. Returns None for anything else.
+/// Parses `crosspoint (on hostname);81` and the mock form
+/// `crosspoint (on hostname);81;mockdevice;8080`. Returns None for anything else,
+/// including a `mockdevice` token with no port.
 pub fn parse_reply(msg: &str) -> Option<Discovered> {
     let rest = msg.strip_prefix("crosspoint (on ")?;
     let (hostname, tail) = rest.split_once(");")?;
     if hostname.is_empty() {
         return None;
     }
-    let ws_port = tail.trim().parse().ok()?;
+    let mut parts = tail.split(';');
+    let ws_port = parts.next()?.trim().parse().ok()?;
+    let mut http_port = None;
+    match parts.next() {
+        // A real device stops after the websocket port.
+        None => {}
+        Some(marker) if marker.trim() == MOCK_MARKER => {
+            // The mock must report the port its web server is bound to.
+            http_port = Some(parts.next()?.trim().parse().ok()?)
+        }
+        Some(_) => return None,
+    }
     Some(Discovered {
         hostname: hostname.to_string(),
         ws_port,
+        http_port,
         ip: IpAddr::from([0, 0, 0, 0]),
     })
 }
@@ -111,8 +147,11 @@ pub async fn discover(targets: &[SocketAddr], timeout: Duration) -> Result<Vec<D
 }
 
 /// Locates a device: UDP discovery on `targets` first, then `device.manual_host` from config.
-/// Production passes `broadcast_targets(DISCOVERY_PORT)`; tests pass loopback targets so the
-/// broadcast never reaches a real device on the LAN.
+/// A real device's web server always listens on [`HTTP_PORT`] (80), so discovery uses the
+/// reply IP on 80; a mock reply reports its own bound HTTP port after [`MOCK_MARKER`] and
+/// that port is used for the mock only. Production passes
+/// `broadcast_targets(DISCOVERY_PORT)`; tests pass loopback targets so the broadcast never
+/// reaches a real device on the LAN.
 pub async fn resolve_device(
     cfg: &Config,
     targets: &[SocketAddr],
@@ -120,24 +159,28 @@ pub async fn resolve_device(
 ) -> Result<Resolved> {
     let found = discover(targets, timeout).await?;
     if let Some(d) = found.first() {
+        let http_port = d.http_port.unwrap_or(HTTP_PORT);
         tracing::debug!(
-            "discovery: using discovered {}:{} hostname {}",
+            "discovery: using discovered {} http {http_port} ws {} hostname {}{}",
             d.ip,
             d.ws_port,
-            d.hostname
+            d.hostname,
+            if d.http_port.is_some() { " (mock)" } else { "" }
         );
         return Ok(Resolved {
             host: d.ip.to_string(),
-            ws_port: d.ws_port,
+            http_port,
+            ws_port: Some(d.ws_port),
             via: Via::Discovery,
         });
     }
     if !cfg.device.manual_host.trim().is_empty() {
         let mh = cfg.device.manual_host.trim();
-        // manual_host carries its own port when it is host:port ("192.168.1.10:8100",
-        // "crosspoint.local:8080"); the device default is 81. A value with several
-        // colons is an IPv6 address without a port.
-        let (host, ws_port) = match mh.rsplit_once(':') {
+        // manual_host carries its own HTTP port when it is host:port
+        // ("192.168.1.10:8080", "crosspoint.local:8080"); a bare host means the device
+        // HTTP port, [`HTTP_PORT`]. A value with several colons is an IPv6 address with
+        // no port.
+        let (host, port) = match mh.rsplit_once(':') {
             Some((h, p))
                 if !h.is_empty()
                     && !h.contains(':')
@@ -146,12 +189,13 @@ pub async fn resolve_device(
             {
                 (h.to_string(), p.parse::<u16>().expect("port checked"))
             }
-            _ => (mh.to_string(), 81),
+            _ => (mh.to_string(), HTTP_PORT),
         };
-        tracing::debug!("discovery: nothing answered, using device.manual_host {host}:{ws_port}");
+        tracing::debug!("discovery: nothing answered, using device.manual_host {host}:{port}");
         return Ok(Resolved {
             host,
-            ws_port,
+            http_port: port,
+            ws_port: None,
             via: Via::Manual,
         });
     }
@@ -170,6 +214,35 @@ mod tests {
         let r = parse_reply("crosspoint (on crosspoint.local);81").unwrap();
         assert_eq!(r.hostname, "crosspoint.local");
         assert_eq!(r.ws_port, 81);
+    }
+
+    #[test]
+    fn device_http_is_always_80_and_the_reply_port_is_websocket_only() {
+        assert_eq!(HTTP_PORT, 80);
+        assert_eq!(MOCK_MARKER, "mockdevice");
+        // A reply advertising a non-80 port still means "talk HTTP to port 80".
+        let r = parse_reply("crosspoint (on crosspoint.local);8135").unwrap();
+        assert_eq!(r.ws_port, 8135);
+        assert_eq!(r.http_port, None, "a real device reports no HTTP port");
+    }
+
+    #[test]
+    fn parses_the_mock_reply_with_both_ports() {
+        let r = parse_reply("crosspoint (on mockx4);8135;mockdevice;8080").unwrap();
+        assert_eq!(r.hostname, "mockx4");
+        assert_eq!(r.ws_port, 8135, "the websocket upload port comes first");
+        assert_eq!(
+            r.http_port,
+            Some(8080),
+            "the mock reports the port its web server is bound to"
+        );
+    }
+
+    #[test]
+    fn rejects_a_mock_marker_without_a_port() {
+        assert!(parse_reply("crosspoint (on mockx4);81;mockdevice").is_none());
+        assert!(parse_reply("crosspoint (on mockx4);81;mockdevice;port").is_none());
+        assert!(parse_reply("crosspoint (on mockx4);81;extra").is_none());
     }
 
     #[test]

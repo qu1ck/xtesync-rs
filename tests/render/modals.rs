@@ -14,6 +14,7 @@ fn settings_modal_shows_every_config_field() {
         "username",
         "password",
         "manual_host",
+        "device web server is on port 80",
         "upload_dir",
         "staging_dir",
         "Book cover thumbnail height (px, 30-1000)",

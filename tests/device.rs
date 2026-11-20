@@ -24,6 +24,7 @@ async fn mock_device() -> (TempDir, DeviceClient) {
         false,
         xtesync::mock::mock_bind(),
         xtesync::mock::mock_bind(),
+        81,
     )
     .await
     .expect("mock device");

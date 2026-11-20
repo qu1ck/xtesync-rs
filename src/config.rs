@@ -13,7 +13,9 @@ pub struct OpdsConfig {
     pub password: String,
 }
 
-/// Device access. `manual_host` is the fallback when UDP broadcast discovery fails.
+/// Device access. `manual_host` is the fallback when UDP broadcast discovery fails. It
+/// reaches the device web server, which always answers on port 80; an explicit
+/// `host:port` in `manual_host` overrides that port.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeviceConfig {
     #[serde(default)]
