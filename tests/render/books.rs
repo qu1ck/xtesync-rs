@@ -1098,3 +1098,98 @@ fn staging_rows_mark_only_non_books() {
         "the warning paints in the secondary colour"
     );
 }
+
+#[test]
+fn a_row_shrinks_back_to_its_content_when_the_feed_changes() {
+    use egui::epaint::Shape;
+
+    let long = {
+        let mut s = String::new();
+        for i in 0..12 {
+            s.push_str("<p>Abzac paragraph ");
+            s.push_str(&i.to_string());
+            s.push_str(" with a fair amount of words so it wraps over several lines. </p>\n");
+        }
+        s
+    };
+    let short = "<p>Case is a cowboy.</p>";
+    let tall = book_html("Dune", "Frank Herbert", &long);
+    let compact = book_html("Neuromancer", "William Gibson", short);
+
+    // The row frames the last frame paints, top to bottom: the selection frame each row
+    // draws around its own band.
+    let row_heights = |out: &egui::FullOutput| -> Vec<f32> {
+        let mut v: Vec<(f32, f32)> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Rect(r)
+                    if r.rect.min.x >= 0.0
+                        && r.rect.max.x <= 585.0
+                        && r.rect.width() > 300.0
+                        && r.rect.height() > 40.0
+                        && r.rect.height() < 500.0 =>
+                {
+                    Some((r.rect.min.y, r.rect.height()))
+                }
+                _ => None,
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        v.into_iter().map(|(_, h)| h).collect()
+    };
+
+    // Control: the same two books in a fresh app, settled, short row first.
+    let mut control = app();
+    control.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![compact.clone(), tall.clone()],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let control_ctx = egui::Context::default();
+    let control_h = row_heights(&render(&control_ctx, &mut control, 3));
+    assert_eq!(control_h.len(), 2, "both rows paint their frame");
+    assert!(
+        control_h[0] < control_h[1],
+        "the short row is the lower one"
+    );
+
+    // Paging: page 1 has the long annotation at index 0, page 2 swaps the two rows.
+    let mut app = app();
+    let ctx = egui::Context::default();
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![tall.clone(), compact.clone()],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let page1 = row_heights(&render(&ctx, &mut app, 3));
+    assert_eq!(page1.len(), 2);
+    assert!(
+        (page1[0] - control_h[1]).abs() < 0.5 && (page1[1] - control_h[0]).abs() < 0.5,
+        "page 1 lays the tall row above the short one: {page1:?} vs {control_h:?}"
+    );
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1".to_string(),
+        books: vec![compact, tall],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let page2 = row_heights(&render(&ctx, &mut app, 3));
+    for (i, h) in page2.iter().enumerate() {
+        assert!(
+            (h - control_h[i]).abs() < 0.5,
+            "row {i} on page 2 is as tall as the same book in a fresh app: page2 {page2:?} vs control {control_h:?}"
+        );
+    }
+}

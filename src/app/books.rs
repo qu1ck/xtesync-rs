@@ -267,13 +267,16 @@ impl App {
                     },
                 );
                 // The band this frame paints is the strip the next frame makes clickable:
-                // its top is the strip's top, and its bottom is the strip's bottom,
-                // extended to the content's bottom plus the inset when the content is
-                // taller than the strip. Padding the top as well would lift the band 6px
-                // over the row above and cover that row's selection frame.
+                // its top is the strip's top, and its height is this row's own content
+                // height plus the inset on both sides. Taking the strip's bottom as well
+                // would make a row ratchet: the strip comes from last frame, so a row that
+                // grew for a long annotation on page 3 would keep that height when page 4
+                // puts a short annotation at the same index, since the strip never shrinks
+                // below what it has already been. Padding the top as well would lift the
+                // band 6px over the row above and cover that row's selection frame.
                 let band = egui::Rect::from_min_max(
                     strip.min,
-                    egui::pos2(strip.max.x, strip.max.y.max(row.response.rect.max.y + pad)),
+                    egui::pos2(strip.max.x, row.response.rect.max.y + pad),
                 );
                 // The scope consumed only the content's height, so step the cursor down to
                 // the band's bottom: the next row must start below this band, not inside
