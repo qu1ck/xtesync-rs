@@ -3,6 +3,7 @@
 //! supplies the body and a footer with the action buttons.
 
 use armas::ext::ArmasContextExt;
+use std::sync::{Arc, Mutex};
 
 use crate::ui::{small_button, small_secondary};
 
@@ -56,6 +57,9 @@ const MIN_BODY_H: f32 = 40.0;
 /// already false, so the frame the press landed in is remembered in egui data: the
 /// backdrop closes on the release, only for a press that happened after the modal
 /// opened, which rules out the opening click's own release.
+///
+/// The `Dialog` lives in egui data for the frames the modal is open, keyed by `spec.id`,
+/// so its fade-in animation runs once and the backdrop keeps its full alpha.
 pub fn modal(
     ctx: &egui::Context,
     spec: ModalSpec<'_>,
@@ -72,7 +76,25 @@ pub fn modal(
         .unwrap_or(0.0)
         .min(body_max);
     let mut natural = 0.0;
-    let mut dialog = armas::prelude::Dialog::new(egui::Id::new(spec.id))
+    // arms' `Dialog` keeps its fade-in animation in the component struct and starts the
+    // animation on any struct that has neither run nor completed, so a `Dialog` built
+    // fresh every frame restarts the fade every frame. The backdrop's alpha is
+    // `eased(dt)` of the current frame's `dt`, so it jitters frame to frame — the
+    // shimmering overlay — and never reaches the full `bg-black/50`. `Dialog` is not
+    // `Clone`, so it cannot go in egui data directly; it lives there as an
+    // `Arc<Mutex<Dialog>>` keyed by the modal id, which lets the fade run to completion
+    // over the opening frames and then hold the overlay at its final alpha. `show`
+    // resets the animation when the card closes, so a reopened modal fades in again.
+    let modal_id = egui::Id::new(spec.id);
+    let dialog_key = modal_id.with("dialog");
+    let dialog_cell = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(dialog_key, || {
+            Arc::new(Mutex::new(armas::prelude::Dialog::new(modal_id)))
+        })
+        .clone()
+    });
+    let mut held = dialog_cell.lock().expect("modal dialog state");
+    let mut dialog = std::mem::replace(&mut *held, armas::prelude::Dialog::new(modal_id))
         .title(spec.title)
         .size(spec.size)
         .closable(true)
@@ -95,6 +117,7 @@ pub fn modal(
             }
         });
     });
+    *held = dialog;
     ctx.data_mut(|d| d.insert_temp(state_id, natural));
     // arms' backdrop is a movable `Area`, and egui sends any `Area` it touches — pressed,
     // clicked, or newly visible in this frame — to the top of the layer order. The

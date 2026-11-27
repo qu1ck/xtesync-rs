@@ -253,6 +253,40 @@ fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
     assert!(!app.cfg.optimize.grayscale, "Save applied the checkbox");
 }
 
+/// arms' `Dialog` starts its fade-in on any component struct that has neither run nor
+/// completed, so a `Dialog` built every frame restarts the fade every frame: the backdrop's
+/// alpha is `eased(dt)` of the current frame's `dt`, so it jitters with the frame `dt` (a
+/// shimmering overlay) and never reaches `bg-black/50`. The modal keeps its `Dialog` in egui
+/// data, so the fade runs to completion and the overlay stops moving. The backdrop `Area`
+/// is laid out at the pass's end, so the first frame paints nothing: read it as alpha 0.
+#[test]
+fn backdrop_overlay_settles_to_a_stable_alpha() {
+    let mut app = app();
+    app.settings_open = true;
+    let ctx = egui::Context::default();
+    let mut alphas = Vec::new();
+    for _ in 0..12 {
+        alphas.push(backdrop_alpha(&render(&ctx, &mut app, 1)).unwrap_or(0));
+    }
+    for pair in alphas.windows(2) {
+        assert!(
+            pair[1] >= pair[0],
+            "overlay alpha fell from {} to {}: {alphas:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(
+        alphas[11], 128,
+        "the overlay never reaches bg-black/50: {alphas:?}"
+    );
+    assert_eq!(
+        alphas[9..12],
+        [128, 128, 128],
+        "the overlay keeps moving after the fade completes: {alphas:?}"
+    );
+}
+
 /// The press inside the card hits no widget and falls through to the backdrop; the card
 /// filter must hold with split press and release, and the field must still take focus.
 #[test]

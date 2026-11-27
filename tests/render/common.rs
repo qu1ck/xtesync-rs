@@ -367,6 +367,22 @@ pub fn card_rect(out: &egui::FullOutput) -> egui::Rect {
         .expect("modal card frame painted")
 }
 
+/// The modal backdrop's fill alpha in a rendered frame. arms fills the whole content rect
+/// with `bg-black/50`, and no other fill in the app spans the screen: the panels' frame
+/// fills are panel-sized, and the card's rounded frame is caught by `card_rect`.
+pub fn backdrop_alpha(out: &egui::FullOutput) -> Option<u8> {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1150.0, 1080.0));
+    out.shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Rect(r) if r.stroke.width == 0.0 && r.rect == screen => {
+                Some(r.fill.a())
+            }
+            _ => None,
+        })
+        .max()
+}
+
 /// One key press and release, in a frame the app renders.
 pub fn press_key(ctx: &egui::Context, app: &mut App, key: egui::Key) {
     let mut events = RawInput::default();
