@@ -1,6 +1,7 @@
 //! xteconvert: CLI EPUB optimizer. Runs the xtesync epubkit pipeline on
-//! `.epub` files with per-step timestamped logging ("Processing book x/y,
-//! step m/n"). Output goes to `<input stem>.opt.epub` next to each input,
+//! `.epub` and `.fb2` files with per-step timestamped logging ("Processing
+//! book x/y, step m/n"). fb2 input is converted to epub in step 2. Output goes
+//! to `<input stem>.opt.epub` next to each input,
 //! unless `--out <dir>` is given. Every pipeline flag defaults to on;
 //! `--no-<flag>` turns one off. Device presets `--x4` (default, 480x800)
 //! and `--x3` (528x792). Exit code is 1 if any book failed.
@@ -12,7 +13,7 @@ use xtesync::config::OptimizeConfig;
 use xtesync::epub;
 
 fn usage() -> String {
-    "usage: xteconvert [flags] file.epub ...\n\
+    "usage: xteconvert [flags] file.epub | file.fb2 ...\n\
      \n\
      device, default X4:\n\
      \x20 --x4   480x800\n\
@@ -26,6 +27,8 @@ fn usage() -> String {
      \n\
      \x20 --out <dir>   write outputs into <dir> (default: next to each input)\n\
      \x20 -h, --help    this text\n\
+     \n\
+     \x20 fb2 input is converted to epub first, then optimized\n\
      \n\
      output naming: <input stem>.opt.epub"
         .to_string()
@@ -82,12 +85,12 @@ fn main() -> ExitCode {
     }
     let books: Vec<PathBuf> = files
         .iter()
-        .filter(|p| p.to_string_lossy().to_ascii_lowercase().ends_with(".epub"))
+        .filter(|p| epub::is_supported(&p.to_string_lossy()))
         .cloned()
         .collect();
     let total = books.len();
     if total == 0 {
-        eprintln!("xteconvert: no .epub files given");
+        eprintln!("xteconvert: no .epub/.fb2 files given");
         return ExitCode::FAILURE;
     }
     let mut failed = 0usize;

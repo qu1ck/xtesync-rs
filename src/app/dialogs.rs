@@ -313,7 +313,7 @@ impl App {
                     .max_height(max_h)
                     .show(ui, |ui| {
                         for (name, r) in &self.summary {
-                            let stem = name.strip_suffix(".epub").unwrap_or(name);
+                            let stem = crate::app::worker::staged_stem(name);
                             ui.label(format!("{name} -> {stem} optimized.epub"));
                             if !r.success {
                                 ui.label(format!("failed: {}", r.error));

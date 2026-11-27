@@ -41,16 +41,29 @@ impl App {
                     egui::Sense::click(),
                 );
                 ui::paint_row(ui, rect, &theme, ticked, resp.hovered());
-                ui.painter().text(
+                let font = egui::FontId::proportional(13.0);
+                let base = ui.painter().text(
                     // Inset by the shared padding on every side: the row band is
                     // `ROW_HEIGHT` tall and the label sits centered in it, so the text
                     // clears the selection frame whether the row is ticked or not.
                     egui::pos2(rect.left() + f32::from(ui::ROW_PADDING), rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     &label,
-                    egui::FontId::proportional(13.0),
+                    font.clone(),
                     theme.foreground(),
                 );
+                if !crate::epub::is_supported(&f.name) {
+                    // Convert drops this file from its queue, so the row says why: the
+                    // warning rides straight after the label in the pane's secondary
+                    // colour, and the row stays tickable for upload.
+                    ui.painter().text(
+                        egui::pos2(base.right(), rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        " — unsupported",
+                        font,
+                        theme.muted_foreground(),
+                    );
+                }
                 if resp.clicked() {
                     if ticked {
                         self.selected_staged.retain(|x| *x != i);

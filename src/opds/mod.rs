@@ -42,10 +42,11 @@ impl Link {
             "http://opds-spec.org/acquisition",
             "http://opds-spec.org/acquisition/open-access",
         ];
-        const BOOK_MIMES: [&str; 6] = [
+        const BOOK_MIMES: [&str; 7] = [
             "application/epub+zip",
             "application/pdf",
             "application/x-mobipocket-ebook",
+            "application/x-fictionbook+xml",
             "application/x-ptl",
             "text/plain",
             "application/x-palm",
@@ -82,6 +83,9 @@ impl Entry {
         }
         let ext = match link.mime.as_str() {
             "application/epub+zip" => "epub",
+            // Grimmory's fb2 acquisition type is x-fictionbook+xml; other servers use the
+            // label without the +xml suffix.
+            "application/x-fictionbook+xml" | "application/x-fictionbook" => "fb2",
             "application/pdf" => "pdf",
             "application/x-mobipocket-ebook" => "mobi",
             "text/plain" => "txt",

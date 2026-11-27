@@ -1,5 +1,7 @@
 //! EPUB optimization pipeline, ported from b1rdmania/epubkit (Python/PIL/lxml)
-//! onto this crate's own DOM, image codec, and zip overlay. The worker runs
+//! onto this crate's own DOM, image codec, and zip overlay. `.fb2` input is
+//! turned into the zip overlay by `fb2::to_book` in step 2, so every step from
+//! the OPF on reads the same overlay an EPUB gives. The worker runs
 //! `optimize` on each staged book: DRM check → in-memory extract → images →
 //! SVG covers → cover generation → reference updates → HTML repair/strip →
 //! unused CSS → fonts → whitespace/page breaks → text cleanup → metadata →
@@ -7,6 +9,7 @@
 
 pub mod css;
 pub mod dom;
+pub mod fb2;
 pub mod html_cleaner;
 pub mod image;
 pub mod metadata;
@@ -184,6 +187,13 @@ impl BookReport {
     }
 }
 
+/// Input the pipeline can open: EPUB (zip) or FictionBook 2, decided by extension
+/// like every other format gate in the app (`scan_staging` sees names, not bytes).
+pub fn is_supported(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".epub") || lower.ends_with(".fb2")
+}
+
 /// Run the full pipeline on one file; `input` stays untouched, `output` is
 /// written as a valid EPUB. `book` is the `(index, total)` position of this
 /// book in a batch, used for the per-step progress log. `progress`, when given,
@@ -226,9 +236,29 @@ pub fn optimize(
 
     // Step 1: DRM check.
     step!(1, "DRM check");
-    // Step 2: open and extract the zip overlay.
-    step!(2, "open and extract");
-    let book = read::Book::open(input)?;
+    // Step 2: open and extract the zip overlay. A `.fb2` input is built into the
+    // same overlay from FictionBook XML in this slot, so the step count stays 20.
+    let book = if input
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".fb2")
+    {
+        let b = fb2::to_book(input)?;
+        let chapters = b.entries.keys().filter(|k| k.ends_with(".xhtml")).count();
+        let images = b
+            .entries
+            .keys()
+            .filter(|k| k.starts_with("images/"))
+            .count();
+        step!(
+            2,
+            &format!("fb2 → epub: {chapters} chapters, {images} images")
+        );
+        b
+    } else {
+        step!(2, "open and extract");
+        read::Book::open(input)?
+    };
     let opf_key = book.opf_key();
     let mut entries = book.entries;
     if read::has_drm(&entries) {

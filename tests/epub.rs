@@ -187,6 +187,144 @@ fn pipeline_runs_every_step_on_x4() {
 }
 
 #[test]
+fn fb2_input_becomes_a_valid_epub() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("book.fb2");
+    let output = dir.path().join("out.epub");
+    std::fs::write(&input, fixtures::fb2_book()).unwrap();
+
+    let report = epub::optimize(&input, &output, &OptimizeConfig::default(), (1, 1), None).unwrap();
+    println!("{report:?}");
+    assert!(report.success, "fb2 pipeline failed: {}", report.error);
+    assert_eq!(report.output_name, "Fb2 Fixture");
+    // The fixture declares a `coverpage`, so the book's own cover is kept and
+    // step 8 generates nothing.
+    assert!(!report.cover_generated, "generated cover over the fb2 one");
+    assert!(
+        report.images_converted >= 1,
+        "formats: {:?}",
+        report.formats
+    );
+
+    let names = entry_names(&output);
+    for want in [
+        "mimetype",
+        "META-INF/container.xml",
+        "content.opf",
+        "styles.css",
+        "toc.ncx",
+        "images/cover.jpg",
+        "chapter-1.xhtml",
+        "chapter-2.xhtml",
+        "chapter-3.xhtml",
+        "chapter-4.xhtml",
+        "chapter-5.xhtml",
+    ] {
+        assert!(
+            names.contains(&want.to_string()),
+            "missing {want}: {names:?}"
+        );
+    }
+
+    let opf = entry_text(&output, "content.opf");
+    // Meta comes from the shape real exports use: `book-title` under
+    // `title-info`, a plain-text `genre`, `document-info/id`, `sequence` in
+    // `title-info`.
+    assert!(opf.contains("Fb2 Fixture"), "opf title: {opf}");
+    assert!(opf.contains("science fiction"), "opf genre: {opf}");
+    assert!(
+        opf.contains("urn:uuid:fb2-fixture"),
+        "opf identifier: {opf}"
+    );
+    assert!(opf.contains("content=\"Mock Series\""), "opf series: {opf}");
+    // fb2 2.0 `publish-info` carries a plain-text publisher.
+    assert!(opf.contains("Mock Press"), "opf publisher: {opf}");
+    assert!(opf.contains(">1956<"), "opf year: {opf}");
+    // The coverpage image is the EPUB cover: `properties="cover-image"` is what
+    // the metadata step reads, and step 9 repoints its href to the converted JPEG.
+    assert!(
+        opf.contains("properties=\"cover-image\""),
+        "opf cover: {opf}"
+    );
+    assert!(
+        opf.contains("href=\"images/cover.jpg\""),
+        "opf cover href: {opf}"
+    );
+
+    // A body-level block wrapper becomes a div; `span` around a `p` is invalid.
+    let ch1 = entry_text(&output, "chapter-1.xhtml");
+    assert!(
+        ch1.contains("<div class=\"title\"><p>Title page</p></div>"),
+        "title page: {ch1}"
+    );
+
+    let ch2 = entry_text(&output, "chapter-2.xhtml");
+    assert!(ch2.contains("First paragraph."), "chapter 2: {ch2}");
+    // fb2's `style` attribute becomes a CSS class, `strong` becomes `b`.
+    assert!(ch2.contains("class=\"epigraph\""), "chapter 2: {ch2}");
+    assert!(ch2.contains("<b>bold</b>"), "chapter 2: {ch2}");
+    assert!(ch2.contains("<h1>Chapter One</h1>"), "chapter 2: {ch2}");
+    // `href="#cover.png"` resolves to the binary's zip key, renamed with the image.
+    assert!(
+        ch2.contains("src=\"images/cover.jpg\""),
+        "chapter 2 image: {ch2}"
+    );
+
+    let ch3 = entry_text(&output, "chapter-3.xhtml");
+    // A section nested inside a chapter (depth 1) is its own chapter file with
+    // an `h1`, so the generated TOC lists it.
+    let ch4 = entry_text(&output, "chapter-4.xhtml");
+    assert!(ch4.contains("<h1>Nested</h1>"), "nested chapter: {ch4}");
+    assert!(ch4.contains("Nested text."), "nested chapter: {ch4}");
+    // A `***` section title becomes a numbered chapter, so the TOC is navigable.
+    let ch5 = entry_text(&output, "chapter-5.xhtml");
+    assert!(
+        ch5.contains("<h1>Chapter 5</h1>"),
+        "punctuation chapter: {ch5}"
+    );
+    assert!(
+        ch5.contains("Punctuation chapter."),
+        "punctuation chapter: {ch5}"
+    );
+    // Each fb2 verse line stays its own paragraph, and the poem keeps its
+    // attribution.
+    assert!(
+        ch3.contains("<p class=\"v\">Line one</p>"),
+        "chapter 3 verse: {ch3}"
+    );
+    assert!(
+        ch3.contains("class=\"text-author\""),
+        "chapter 3 attribution: {ch3}"
+    );
+    assert!(ch3.contains("Line one"), "chapter 3: {ch3}");
+
+    // The TOC is generated from the spine chapters by step 17.
+    let ncx = entry_text(&output, "toc.ncx");
+    assert!(
+        ncx.contains("Chapter One") && ncx.contains("Chapter Two"),
+        "toc: {ncx}"
+    );
+}
+
+#[test]
+fn fb2_in_windows1251_decodes_to_utf8() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("book.fb2");
+    let output = dir.path().join("out.epub");
+    std::fs::write(&input, fixtures::fb2_book_windows1251()).unwrap();
+
+    let report = epub::optimize(&input, &output, &OptimizeConfig::default(), (1, 1), None).unwrap();
+    assert!(report.success, "windows-1251 fb2 failed: {}", report.error);
+    // The declared encoding is converted, so Cyrillic reaches the OPF and the
+    // title-derived name is not mojibake.
+    let opf = entry_text(&output, "content.opf");
+    assert!(opf.contains("Покоритель"), "opf title: {opf}");
+    assert_eq!(report.output_name, "Покоритель");
+    let ch2 = entry_text(&output, "chapter-2.xhtml");
+    assert!(ch2.contains("First paragraph."), "chapter 2: {ch2}");
+}
+
+#[test]
 fn x3_preset_resizes_to_528x792() {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("book.epub");

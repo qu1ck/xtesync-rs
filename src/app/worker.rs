@@ -195,6 +195,18 @@ fn freshest(
     best.filter(|r| r.at > started)
 }
 
+/// The staged name without its format extension: `A.fb2` → `A`, `A.epub` → `A`.
+/// Output names (`{stem} optimized.epub`) and the summary modal both need it.
+pub(crate) fn staged_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for ext in [".epub", ".fb2"] {
+        if lower.ends_with(ext) {
+            return name[..name.len() - ext.len()].to_string();
+        }
+    }
+    name.to_string()
+}
+
 /// The staging dir's files, sorted by name; a missing dir scans as empty, and
 /// subdirectories are skipped (the staging dir is flat).
 fn scan_staging(dir: &Path) -> std::io::Result<Vec<StagedFile>> {
@@ -282,7 +294,7 @@ async fn convert_book(cfg: &Config, state: &mut WorkerState, ctx: &mut RunCtx<'_
     let idx = state.convert_pos;
     let total = state.convert_queue.len();
     let name = state.convert_queue[idx].clone();
-    let stem = name.strip_suffix(".epub").unwrap_or(&name).to_string();
+    let stem = staged_stem(&name);
     let dir = cfg.staging_dir();
     let opt = cfg.optimize.clone();
     let input = dir.join(&name);
@@ -481,7 +493,7 @@ async fn run(
             };
             state.convert_queue = files
                 .into_iter()
-                .filter(|f| f.name.to_ascii_lowercase().ends_with(".epub"))
+                .filter(|f| crate::epub::is_supported(&f.name))
                 .map(|f| f.name)
                 .collect();
             state.convert_pos = 0;
@@ -492,7 +504,7 @@ async fn run(
                 return (
                     Ev::Converted {
                         reports: Vec::new(),
-                        msg: "no .epub files staged".to_string(),
+                        msg: "no .epub/.fb2 files staged".to_string(),
                     },
                     None,
                 );

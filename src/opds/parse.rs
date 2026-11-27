@@ -393,6 +393,33 @@ mod tests {
     }
 
     #[test]
+    fn fb2_acquisition_names_the_fb2_extension() {
+        // Grimmory's download href has no filename, so the extension comes from the MIME.
+        let entry = Entry {
+            id: "urn:booklore:book:5".to_string(),
+            title: "Покоритель Звездных врат".to_string(),
+            author: String::new(),
+            updated: String::new(),
+            summary: String::new(),
+            links: vec![Link {
+                rel: "http://opds-spec.org/acquisition".to_string(),
+                href: "http://opds.local:6060/api/v1/opds/5/download?fileId=7".to_string(),
+                mime: "application/x-fictionbook+xml".to_string(),
+                title: "FB2".to_string(),
+            }],
+            num_entries: None,
+        };
+        assert!(
+            entry.acquisition().is_some(),
+            "the fb2 mime is an acquisition"
+        );
+        assert_eq!(
+            entry.download_name().unwrap(),
+            "Покоритель Звездных врат.fb2"
+        );
+    }
+
+    #[test]
     fn resolves_relative_links_against_feed_url() {
         let base = Url::parse("http://opds.local:6060/api/v1/opds/shelf/12345").unwrap();
         let u = resolve(&base, "/api/v1/opds/book/1/download").unwrap();

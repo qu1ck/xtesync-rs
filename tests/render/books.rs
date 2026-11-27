@@ -1050,3 +1050,51 @@ fn a_full_page_of_books_requests_every_cover_url() {
         wanted.len() - fetched.len()
     );
 }
+
+#[test]
+fn staging_rows_mark_only_non_books() {
+    let mut app = app();
+    app.apply_event(Ev::Staged {
+        files: vec![
+            StagedFile {
+                name: "Notes.txt".to_string(),
+                size: 12_288,
+            },
+            StagedFile {
+                name: "Story.fb2".to_string(),
+                size: 50_000,
+            },
+        ],
+        msg: String::new(),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    let text = painted_text(&out);
+    assert!(text.contains("Notes.txt (12 KiB)"), "txt row: {text}");
+    assert!(text.contains("Story.fb2 (48 KiB)"), "fb2 row: {text}");
+
+    // The warning is a second galley on the txt row only, in the pane's secondary
+    // colour: the Convert queue drops that file, the fb2 row gets no warning.
+    let rows = text_rects_out(&out);
+    let warn: Vec<(egui::Rect, String, usize)> = rows
+        .iter()
+        .filter(|(_, t, _)| t == " — unsupported")
+        .cloned()
+        .collect();
+    assert_eq!(warn.len(), 1, "one warning row: {warn:?}");
+    let label = rows
+        .iter()
+        .find(|(_, t, _)| t == "Notes.txt (12 KiB)")
+        .expect("the txt row label is painted");
+    assert!(
+        (warn[0].0.center().y - label.0.center().y).abs() < 1.0,
+        "the warning sits on the txt row: {:?} vs {:?}",
+        warn[0].0,
+        label.0
+    );
+    assert_eq!(
+        text_color(&out, " — unsupported"),
+        Some(armas::theme::Theme::dark().muted_foreground()),
+        "the warning paints in the secondary colour"
+    );
+}

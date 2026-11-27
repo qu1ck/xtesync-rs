@@ -378,6 +378,49 @@ async fn convert_optimizes_every_staged_book() {
 }
 
 #[tokio::test]
+async fn convert_converts_a_staged_fb2() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(
+        staging.join("Story.fb2"),
+        xtesync::mock::fixtures::fb2_book(),
+    )
+    .expect("Story.fb2");
+    std::fs::write(staging.join("Notes.txt"), b"not a book").expect("Notes.txt");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    match recv_conversion(&mut rx_ev).await {
+        Ev::Converted { reports, .. } => {
+            // Only the fb2 book is queued; the `.txt` row is warning-only.
+            assert_eq!(reports.len(), 1, "one report per queued book: {reports:?}");
+            assert_eq!(reports[0].0, "Story.fb2");
+            let r = &reports[0].1;
+            assert!(r.success, "report error: {}", r.error);
+            assert_eq!(r.output_name, "Fb2 Fixture");
+            assert!(r.images_converted >= 1, "formats: {:?}", r.formats);
+        }
+        other => panic!("expected Converted, got {other:?}"),
+    }
+    assert!(
+        !staging.join("Story.fb2").exists(),
+        "the fb2 original is replaced, like an epub"
+    );
+    assert!(
+        staging.join("Story optimized.epub").is_file(),
+        "the epub is staged"
+    );
+    assert!(
+        staging.join("Notes.txt").is_file(),
+        "the unsupported file is untouched"
+    );
+}
+
+#[tokio::test]
 async fn convert_reports_drm_books_without_touching_them() {
     let mut files = xtesync::mock::fixtures::rich_epub_files();
     files.push((

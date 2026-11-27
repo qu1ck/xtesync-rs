@@ -45,7 +45,10 @@ a windowed run.
 ## xteconvert: headless CLI optimizer
 
 `cargo run --bin xteconvert -- [flags] file.epub ...` runs the same epubkit
-pipeline as the Convert button, no display needed. Every step flag defaults to
+pipeline as the Convert button, no display needed. Input is `.epub` or `.fb2`
+(the extension match is case-insensitive); a `.fb2` is converted to EPUB as
+pipeline step 2, before any other step, and files with any other extension are
+skipped. Every step flag defaults to
 on; `--no-<flag>` turns it off (`--no-images`, `--no-grayscale`, `--no-dither`,
 `--no-quantize`, `--no-contrast`, `--no-light-novel`, `--no-strip-attrs`,
 `--no-unused-css`, `--no-fonts`, `--no-whitespace`, `--no-text-cleanup`,

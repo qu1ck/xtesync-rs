@@ -1,6 +1,8 @@
 //! The bytes the mock servers hand out: a real JPEG cover and a hand-built stored-zip
 //! EPUB.
 
+use base64::Engine as _;
+
 pub fn cover_bytes(w: u32, h: u32, seed: u32) -> Vec<u8> {
     // JPEG cannot carry the alpha channel, so build an Rgb8 buffer.
     let mut img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> = image::ImageBuffer::new(w, h);
@@ -43,6 +45,45 @@ pub fn sample_epub() -> Vec<u8> {
         ("OEBPS/content.xhtml", b"<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Sample</title></head><body><h1>Sample book</h1><p>xtesync fixture text.</p></body></html>"),
     ];
     zip_store(&files)
+}
+
+/// A FictionBook 2 book that hits every part of the fb2 → epub step: meta (genre,
+/// author, title, lang, publisher, year, document-id), two top-level sections, a
+/// nested section, an `epigraph`-styled paragraph, `empty-line`, `poem`/`stanza`,
+/// `strong`, an inline `<image>`, and a base64 PNG big enough for the image step to
+/// resize and convert.
+pub fn fb2_book() -> Vec<u8> {
+    let cover = base64::engine::general_purpose::STANDARD.encode(cover_png(900, 1500, 7));
+    format!(
+        r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+<description>
+<title-info><genre>science fiction</genre><author><first-name>Isaac</first-name><last-name>Asimov</last-name></author><book-title>Fb2 Fixture</book-title><lang>ru</lang><sequence name="Mock Series" number="02"/></title-info>
+<coverpage><image xlink:href="#cover.png"/></coverpage>
+<publish-info><publisher>Mock Press</publisher><year>1956</year></publish-info>
+<document-info><id>urn:uuid:fb2-fixture</id></document-info>
+</description>
+<body>
+<title><p>Title page</p></title>
+<section><title><p>Chapter One</p></title><epigraph><p>First paragraph.</p><text-author>Isaac Asimov</text-author></epigraph><empty-line/><p>Second paragraph with <strong>bold</strong>.</p><image xlink:href="#cover.png"/></section>
+<section><title><p>Chapter Two</p></title><poem><v>Line one</v><v>Line two</v><text-author>Isaac Asimov</text-author></poem><stanza><v>Stanza line</v></stanza><section><title><p>Nested</p></title><p>Nested text.</p></section><section><title><p>***</p></title><p>Punctuation chapter.</p></section></section>
+</body>
+<binary id="cover.png" content-type="image/jpg">{cover}</binary>
+</FictionBook>"##
+    )
+    .into_bytes()
+}
+
+/// The fixture the way a Cyrillic export writes it: the XML declaration says
+/// `windows-1251` and every byte is windows-1251.
+pub fn fb2_book_windows1251() -> Vec<u8> {
+    let text = String::from_utf8_lossy(&fb2_book())
+        .replace("encoding=\"utf-8\"", "encoding=\"windows-1251\"")
+        .replace("Fb2 Fixture", "Покоритель");
+    encoding_rs::WINDOWS_1251
+        .encode(text.as_str())
+        .0
+        .into_owned()
 }
 
 /// A book that exercises every pipeline step: a RGB cover PNG that needs resize +
