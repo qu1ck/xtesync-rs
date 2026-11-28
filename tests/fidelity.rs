@@ -8,7 +8,7 @@
 
 use url::Url;
 
-use xtesync::config::{Config, OpdsConfig};
+use xtesync::config::{Config, ServerConfig};
 use xtesync::mock::{MockOpdsConfig, start_mock_opds};
 use xtesync::opds::{Entry, Link, OpdsClient};
 
@@ -60,8 +60,9 @@ fn entry_shape(entries: &[Entry]) -> String {
 }
 
 async fn clients() -> (OpdsClient, OpdsClient) {
-    let cfg = Config::load().expect("config file with [opds] credentials");
-    let real = OpdsClient::new(&cfg.opds).expect("real client");
+    let cfg = Config::load().expect("config file with a configured server");
+    let real =
+        OpdsClient::new(cfg.servers.first().expect("the first server")).expect("real client");
     let srv = start_mock_opds(MockOpdsConfig {
         username: "mockuser".to_string(),
         password: "mockpass".to_string(),
@@ -69,7 +70,8 @@ async fn clients() -> (OpdsClient, OpdsClient) {
     })
     .await
     .expect("mock opds");
-    let mock = OpdsClient::new(&OpdsConfig {
+    let mock = OpdsClient::new(&ServerConfig {
+        name: "Mock".to_string(),
         base_url: format!("http://{}/api/v1/opds", srv.addr),
         username: "mockuser".to_string(),
         password: "mockpass".to_string(),

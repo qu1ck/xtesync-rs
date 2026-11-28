@@ -21,6 +21,8 @@ use crate::opds::{Entry, OpdsClient};
 #[derive(Default)]
 pub struct WorkerState {
     books: Vec<Entry>,
+    /// Index into `cfg.servers` for the selected server.
+    active: usize,
     /// Staged files as the last scan saw them, so upload indexes resolve.
     staged: Vec<StagedFile>,
     /// Cached device folder listings (path -> children) for the tree.
@@ -62,14 +64,18 @@ pub async fn worker(
         cmd_tx: &cmd_tx,
     };
     let mut cfg = cfg;
-    let mut opds = match OpdsClient::new(&cfg.opds) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            // A blank or bad `base_url` must not end the worker: the device and staging
-            // commands keep answering, and the OPDS ones report the config problem.
-            let _ = ctx.tx.send(Ev::Error(e.to_string())).await;
-            None
-        }
+    let mut opds = match cfg.servers.first() {
+        Some(s) => match OpdsClient::new(s) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // A blank or bad `base_url` must not end the worker: the device and staging
+                // commands keep answering, and the OPDS ones report the config problem.
+                let _ = ctx.tx.send(Ev::Error(e.to_string())).await;
+                None
+            }
+        },
+        // No servers configured: an OPDS command reports it when one runs.
+        None => None,
     };
     let mut state = WorkerState::default();
     // Cover downloads run as jobs on the runtime's thread pool; the command loop never
@@ -677,15 +683,46 @@ async fn run(
                 Err(e) => Ev::Error(e.to_string()),
             }
         }
-        Cmd::ApplyConfig(new_cfg) => {
-            *cfg = new_cfg;
-            match OpdsClient::new(&cfg.opds) {
-                Ok(c) => *opds = Some(c),
-                Err(e) => {
-                    // The old client goes, so the next OPDS command reports the bad
-                    // config; the device and staging paths keep working.
+        Cmd::SelectServer(idx) => {
+            state.active = idx.min(cfg.servers.len().saturating_sub(1));
+            match cfg.servers.get(state.active) {
+                Some(s) => match OpdsClient::new(s) {
+                    Ok(c) => {
+                        *opds = Some(c);
+                        Ev::Info(format!("server {} selected", s.label()))
+                    }
+                    Err(e) => {
+                        // Like startup, a bad base_url keeps the worker alive.
+                        *opds = None;
+                        Ev::Error(e.to_string())
+                    }
+                },
+                None => {
                     *opds = None;
-                    return (Ev::Error(format!("settings: {e}")), None);
+                    Ev::Warn("no OPDS server configured".to_string())
+                }
+            }
+        }
+        Cmd::ApplyConfig(new_cfg, idx) => {
+            *cfg = new_cfg;
+            // The app sends the server to query; reorder/remove can leave the index
+            // past the end, so clamp it like the startup load does.
+            state.active = idx.min(cfg.servers.len().saturating_sub(1));
+            match cfg.servers.get(state.active) {
+                Some(s) => match OpdsClient::new(s) {
+                    Ok(c) => *opds = Some(c),
+                    Err(e) => {
+                        // The old client goes, so the next OPDS command reports the bad
+                        // config; the device and staging paths keep working.
+                        *opds = None;
+                        return (Ev::Error(format!("settings: {e}")), None);
+                    }
+                },
+                None => {
+                    // Save with no servers: OPDS commands report it, as a blank
+                    // base_url did in the single-server config.
+                    *opds = None;
+                    return (Ev::Warn("no OPDS server configured".to_string()), None);
                 }
             }
             Ev::Info("settings applied".to_string())

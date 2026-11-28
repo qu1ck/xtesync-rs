@@ -5,11 +5,18 @@ use armas::prelude::*;
 use egui::Context;
 
 use crate::app::{App, Cmd, SettingsTab};
+use crate::config::ServerConfig;
 use crate::ui::{ModalAction, ModalSpec, modal};
+
+/// The server list panel's minimum height, in px: `max_height` only
+/// clamps from above, the list's real floor is the card budget fed
+/// down as `available`, so `Ui::set_min_height` on the panel is what
+/// keeps the viewport tall on a short window. 144 × 1.6.
+const SERVER_LIST_MIN_H: f32 = crate::ui::ROW_HEIGHT * 9.6;
 
 impl App {
     /// Settings modal: edits a draft copy of the config. The form is split into two tabs —
-    /// `General` (OPDS server, device, paths, theme, cover size) and `Conversion` (the target
+    /// `General` (OPDS servers, device, paths, theme, cover size) and `Conversion` (the target
     /// display and every pipeline toggle, in two columns) — and the tab is chosen by the
     /// header labels. Save applies the whole draft (both tabs edit the same draft, so an
     /// unvisited tab keeps its values), sends `Cmd::ApplyConfig` (worker saves the file and
@@ -71,24 +78,131 @@ impl App {
                         let d = &mut self.settings_draft;
                         match tab {
                             SettingsTab::General => {
+                                ui.label("OPDS servers");
+                                let servers = &mut d.servers;
+                                // The selected entry, clamped so add/remove keep the
+                                // index inside the list every frame.
+                                let mut sel =
+                                    self.settings_server.min(servers.len().saturating_sub(1));
                                 ui.horizontal(|ui| {
-                                    ui.label("OPDS server");
-                                    ui.label("base_url");
-                                    crate::ui::TextField::new("http://host:6060/api/v1/opds")
-                                        .width(360.0)
-                                        .show(ui, &mut d.opds.base_url);
+                                    // Fixed-size list panel: one row per server, the
+                                    // name (or base_url fallback) as the row label.
+                                    ui.vertical(|ui| {
+                                        ui.set_width(120.0);
+                                        ui.set_min_height(SERVER_LIST_MIN_H);
+                                        let theme = ui.ctx().armas_theme();
+                                        // Fixed-height scrollable server list; rows are
+                                        // painted with the panes' shared selection style,
+                                        // exactly like the staging panel's rows.
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("server_list")
+                                            .max_height(SERVER_LIST_MIN_H)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                // Rows stack flush, like the staging list.
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                for (i, s) in servers.iter().enumerate() {
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        egui::Vec2::new(
+                                                            ui.available_width(),
+                                                            crate::ui::ROW_HEIGHT,
+                                                        ),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    crate::ui::paint_row(
+                                                        ui,
+                                                        rect,
+                                                        &theme,
+                                                        i == sel,
+                                                        resp.hovered(),
+                                                    );
+                                                    let font = egui::FontId::proportional(13.0);
+                                                    let pad = f32::from(crate::ui::ROW_PADDING);
+                                                    ui.painter().text(
+                                                        egui::pos2(
+                                                            rect.left() + pad,
+                                                            rect.center().y,
+                                                        ),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        s.label(),
+                                                        font,
+                                                        theme.foreground(),
+                                                    );
+                                                    if resp.clicked() {
+                                                        sel = i;
+                                                    }
+                                                }
+                                            });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("+").clicked() {
+                                                servers.push(ServerConfig::default());
+                                                sel = servers.len() - 1;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !servers.is_empty(),
+                                                    egui::Button::new("−"),
+                                                )
+                                                .clicked()
+                                            {
+                                                servers.remove(sel);
+                                                sel = sel.min(servers.len().saturating_sub(1));
+                                            }
+                                            if ui
+                                                .add_enabled(sel > 0, egui::Button::new("▲"))
+                                                .clicked()
+                                            {
+                                                servers.swap(sel, sel - 1);
+                                                sel -= 1;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    sel + 1 < servers.len(),
+                                                    egui::Button::new("▼"),
+                                                )
+                                                .clicked()
+                                            {
+                                                servers.swap(sel, sel + 1);
+                                                sel += 1;
+                                            }
+                                        });
+                                    });
+                                    ui.add(egui::Separator::default().vertical().spacing(8.0));
+                                    // The fields edit the entry selected on the left, in
+                                    // two columns: name/username left, url/password right.
+                                    ui.vertical(|ui| {
+                                        if let Some(s) = servers.get_mut(sel) {
+                                            ui.columns(2, |uis| {
+                                                for (col, ui) in uis.iter_mut().enumerate() {
+                                                    let w = ui.available_width();
+                                                    if col == 0 {
+                                                        crate::ui::TextField::new("server name")
+                                                            .label("name")
+                                                            .width(w)
+                                                            .show(ui, &mut s.name);
+                                                        crate::ui::TextField::new("username")
+                                                            .label("username")
+                                                            .width(w)
+                                                            .show(ui, &mut s.username);
+                                                    } else {
+                                                        crate::ui::TextField::new(
+                                                            "http://host:6060/api/v1/opds",
+                                                        )
+                                                        .label("base_url")
+                                                        .width(w)
+                                                        .show(ui, &mut s.base_url);
+                                                        crate::ui::TextField::new("password")
+                                                            .label("password")
+                                                            .password(true)
+                                                            .width(w)
+                                                            .show(ui, &mut s.password);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
                                 });
-                                ui.horizontal(|ui| {
-                                    crate::ui::TextField::new("username")
-                                        .label("username")
-                                        .width(170.0)
-                                        .show(ui, &mut d.opds.username);
-                                    crate::ui::TextField::new("password")
-                                        .label("password")
-                                        .password(true)
-                                        .width(170.0)
-                                        .show(ui, &mut d.opds.password);
-                                });
+                                self.settings_server = sel;
                                 ui.horizontal(|ui| {
                                     ui.label("Crosspoint device");
                                     ui.label(
@@ -235,7 +349,23 @@ impl App {
             self.settings_open = false;
             // Cached covers are scaled for the old height; rows refetch at the new one.
             self.covers.clear();
-            self.send(Cmd::ApplyConfig(self.cfg.clone()));
+            // The nav/shelf links carry the old server's absolute hrefs; drop them
+            // so the root dropdown can't request the old host after a save.
+            self.nav.clear();
+            self.shelves.clear();
+            // Reorder/remove in the draft can leave the active index past the end.
+            self.active_server = self
+                .active_server
+                .min(self.cfg.servers.len().saturating_sub(1));
+            // The server row selected in the General tab's list becomes the server
+            // the app queries; a save from the Conversion tab keeps the dropdown's
+            // pick (its selection is only an edit target).
+            if self.settings_tab == SettingsTab::General {
+                self.active_server = self
+                    .settings_server
+                    .min(self.cfg.servers.len().saturating_sub(1));
+            }
+            self.send(Cmd::ApplyConfig(self.cfg.clone(), self.active_server));
             self.send(Cmd::LoadRoot);
             self.send(Cmd::RefreshDevice);
         } else if matches!(out.action, ModalAction::Cancel) || out.close {

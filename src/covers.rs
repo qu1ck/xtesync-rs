@@ -127,8 +127,11 @@ pub fn thumbnail(bytes: &[u8], max_h: u32) -> anyhow::Result<Arc<ColorImage>> {
         anyhow::bail!("cover image has zero size");
     }
     let (w, h) = scale_to_max_height(w, h, max_h);
-    let small = image.resize(w, h, image::imageops::FilterType::Lanczos3);
+    // `resize` keeps the aspect ratio and can land a pixel short of the target, so the
+    // bytes would no longer match `ColorImage::new`'s `[w, h]` assert in epaint.
+    let small = image.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
     let rgba = small.to_rgba8();
+    debug_assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
     Ok(Arc::new(ColorImage::from_rgba_unmultiplied(
         [w as usize, h as usize],
         rgba.as_raw(),
@@ -142,4 +145,31 @@ pub fn scale_to_max_height(w: u32, h: u32, max_h: u32) -> (u32, u32) {
     }
     let w = ((w as f64) * (max_h as f64) / (h as f64)).round() as u32;
     (w.max(1), max_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for the worker panic: a 327×500 cover scaled to height 210 targets
+    /// [137, 210], but aspect-preserving `resize` landed at 137×209 — one row short —
+    /// and epaint's `ColorImage` size assert failed with exactly the observed sizes.
+    #[test]
+    fn thumbnail_rgba_matches_the_scaled_size() {
+        let buffer = image::ImageBuffer::from_pixel(327, 500, image::Rgb([70, 120, 160]));
+        let mut bytes = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(&buffer, 327, 500, image::ExtendedColorType::Rgb8)
+                .expect("encode png");
+        }
+        let small = thumbnail(&bytes, 210).expect("thumbnail");
+        assert_eq!(small.size, [137, 210], "the scaled target size");
+        assert_eq!(
+            pixel_bytes(&small),
+            137 * 210 * 4,
+            "bytes fill the size exactly"
+        );
+    }
 }

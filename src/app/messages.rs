@@ -8,6 +8,8 @@ use crate::opds::{Entry, Nav, Shelf};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     LoadRoot,
+    /// Rebuild the OPDS client for `servers[idx]` and reload the root listing.
+    SelectServer(usize),
     OpenFeed {
         url: String,
         title: String,
@@ -44,8 +46,8 @@ pub enum Cmd {
     DeviceDelete(String),
     /// Create a folder named `name` inside `parent` on the device.
     DeviceMkdir(String, String),
-    /// Persist `cfg` to the config file and rebuild the OPDS client from it.
-    ApplyConfig(Config),
+    /// Rebuild the OPDS client for `servers[idx]` from the applied config.
+    ApplyConfig(Config, usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +135,7 @@ pub struct StagedFile {
 pub(crate) fn status_words(cmd: &Cmd) -> String {
     match cmd {
         Cmd::LoadRoot => "loading catalog root".to_string(),
+        Cmd::SelectServer(i) => format!("selecting server {i}"),
         Cmd::OpenFeed { title, .. } => format!("opening {title}"),
         Cmd::Search(q) => format!("searching {q}"),
         Cmd::DownloadSelected(idxs) => format!("downloading {} books", idxs.len()),
@@ -151,6 +154,6 @@ pub(crate) fn status_words(cmd: &Cmd) -> String {
         }
         Cmd::DeviceDelete(path) => format!("deleting {path}"),
         Cmd::DeviceMkdir(parent, name) => format!("creating folder {name} in {parent}"),
-        Cmd::ApplyConfig(_) => "applying settings".to_string(),
+        Cmd::ApplyConfig(_, _) => "applying settings".to_string(),
     }
 }

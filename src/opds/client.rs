@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use url::Url;
 
-use crate::config::OpdsConfig;
+use crate::config::ServerConfig;
 use crate::http::{LastLog, send_and_record};
 use crate::opds::parse::{parse_feed, parse_opensearch_template, resolve};
 use crate::opds::{Entry, Feed, Nav, Shelf};
@@ -20,7 +20,7 @@ pub struct OpdsClient {
 }
 
 impl OpdsClient {
-    pub fn new(cfg: &OpdsConfig) -> Result<Self> {
+    pub fn new(cfg: &ServerConfig) -> Result<Self> {
         let base_url = Url::parse(&cfg.base_url)
             .with_context(|| format!("invalid OPDS base_url {}", cfg.base_url))?;
         let http = reqwest::Client::builder()

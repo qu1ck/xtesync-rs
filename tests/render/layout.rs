@@ -11,7 +11,12 @@ fn exiting_writes_the_config_even_without_a_worker() {
     unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
     let mut app = app();
     app.settings_open = true;
-    app.settings_draft.opds.base_url = "http://cfg.local/opds".to_string();
+    app.settings_draft.servers = vec![ServerConfig {
+        name: "Cfg".to_string(),
+        base_url: "http://cfg.local/opds".to_string(),
+        username: String::new(),
+        password: String::new(),
+    }];
     let ctx = egui::Context::default();
     // Settle the content-sized card before clicking the footer.
     let out = render(&ctx, &mut app, 4);

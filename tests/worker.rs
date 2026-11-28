@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use xtesync::app::{App, Cmd, Ev, worker};
-use xtesync::config::Config;
+use xtesync::config::{Config, ServerConfig};
 use xtesync::device::DeviceStatus;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 
@@ -83,9 +83,12 @@ async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
 
     let mut cfg = Config::default();
     cfg.device.manual_host = dev.http_addr.to_string();
-    cfg.opds.base_url = format!("http://{}/api/v1/opds", srv.addr);
-    cfg.opds.username = "mockuser".to_string();
-    cfg.opds.password = "mockpass".to_string();
+    cfg.servers = vec![ServerConfig {
+        name: "Mock".to_string(),
+        base_url: format!("http://{}/api/v1/opds", srv.addr),
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+    }];
     cfg.paths.staging_dir = tmp.path().join("staging").to_string_lossy().to_string();
     (cfg, vec![SocketAddr::from(([127, 0, 0, 1], 59999))], tmp)
 }
@@ -160,7 +163,7 @@ async fn status_success_queues_a_folder_listing() {
 #[tokio::test]
 async fn upload_requires_the_book_to_be_downloaded_first() {
     let (cfg, targets, _tmp) = fixtures().await;
-    let base = cfg.opds.base_url.clone();
+    let base = cfg.servers[0].base_url.clone();
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
@@ -193,7 +196,7 @@ async fn upload_requires_the_book_to_be_downloaded_first() {
 #[tokio::test]
 async fn uploaded_book_lands_in_the_device_upload_folder() {
     let (cfg, targets, tmp) = fixtures().await;
-    let base = cfg.opds.base_url.clone();
+    let base = cfg.servers[0].base_url.clone();
     let staging = cfg.staging_dir();
     let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
@@ -294,7 +297,7 @@ async fn clear_staging_deletes_every_staged_file() {
 #[tokio::test]
 async fn a_blank_opds_base_url_keeps_the_staging_and_device_paths_working() {
     let (mut cfg, targets, _tmp) = fixtures().await;
-    cfg.opds.base_url = String::new();
+    cfg.servers[0].base_url = String::new();
     let staging = cfg.staging_dir();
     std::fs::create_dir_all(&staging).expect("staging dir");
     std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
@@ -572,7 +575,7 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
     let mut new_cfg = cfg.clone();
     new_cfg.device.upload_dir = "/Library".to_string();
     tx_cmd
-        .send(Cmd::ApplyConfig(new_cfg.clone()))
+        .send(Cmd::ApplyConfig(new_cfg.clone(), 0))
         .expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Info(msg) => assert!(msg.contains("settings applied"), "{msg}"),
@@ -592,8 +595,8 @@ async fn applying_settings_reloads_the_catalog_without_writing_the_file() {
 
     // Rebuild must react to a bad base_url: the old client is replaced, not kept.
     let mut bad = new_cfg.clone();
-    bad.opds.base_url = "not-a-url".to_string();
-    tx_cmd.send(Cmd::ApplyConfig(bad)).expect("send");
+    bad.servers[0].base_url = "not-a-url".to_string();
+    tx_cmd.send(Cmd::ApplyConfig(bad, 0)).expect("send");
     match recv_non_cover(&mut rx_ev).await {
         Ev::Error(msg) => assert!(
             msg.contains("settings:") && msg.contains("not-a-url"),
@@ -680,7 +683,7 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
         queued.push(cmd);
     }
     assert!(
-        queued.contains(&Cmd::ApplyConfig(app.cfg.clone())),
+        queued.contains(&Cmd::ApplyConfig(app.cfg.clone(), 0)),
         "Save did not send ApplyConfig: {queued:?}"
     );
 
@@ -719,7 +722,7 @@ async fn settings_save_click_applies_the_draft_and_writes_nothing() {
 #[tokio::test]
 async fn a_slow_cover_download_does_not_block_navigation() {
     let (cfg, targets, _tmp) = fixtures().await;
-    let base = cfg.opds.base_url.clone();
+    let base = cfg.servers[0].base_url.clone();
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
@@ -749,7 +752,7 @@ async fn a_slow_cover_download_does_not_block_navigation() {
 #[tokio::test]
 async fn navigating_away_cancels_an_unwanted_cover_job() {
     let (cfg, targets, _tmp) = fixtures().await;
-    let base = cfg.opds.base_url.clone();
+    let base = cfg.servers[0].base_url.clone();
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, mut rx_ev) = mpsc::channel(8);
     tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
@@ -799,5 +802,133 @@ async fn navigating_away_cancels_an_unwanted_cover_job() {
             );
         }
         other => panic!("expected the wanted cover, got {other:?}"),
+    }
+}
+
+/// The server dropdown's command: `Cmd::SelectServer` rebuilds the worker's client for
+/// that config entry, so the next request goes to that server's address.
+#[tokio::test]
+async fn selecting_the_second_server_loads_its_root() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    // A second mock server serves the same catalog, so only the request URL can tell
+    // which client answered.
+    let srv2 = start_mock_opds(MockOpdsConfig {
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+        root_path: "/api/v1/opds".to_string(),
+    })
+    .await
+    .expect("second mock opds");
+    let mut cfg = cfg;
+    cfg.servers.push(ServerConfig {
+        name: "Two".to_string(),
+        base_url: format!("http://{}/api/v1/opds", srv2.addr),
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+    });
+    let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::SelectServer(1)).expect("send");
+    match rx_ev.recv().await.expect("selection answer") {
+        Ev::Info(msg) => assert_eq!(msg, "server Two selected", "{msg}"),
+        other => panic!("expected server selection info, got {other:?}"),
+    }
+
+    tx_cmd.send(Cmd::LoadRoot).expect("send");
+    // The command carries its HTTP request before its own event; the URL proves which
+    // server the request hit.
+    match rx_ev.recv().await.expect("http log") {
+        Ev::Http { url, .. } => assert!(
+            url.contains(&srv2.addr.to_string()),
+            "the root request must hit the second server: {url}"
+        ),
+        other => panic!("expected Http, got {other:?}"),
+    }
+    match rx_ev.recv().await.expect("root feed") {
+        Ev::Root { nav, shelves } => assert!(
+            !nav.is_empty() && !shelves.is_empty(),
+            "root from the second server: {nav:?} {shelves:?}"
+        ),
+        other => panic!("expected Root, got {other:?}"),
+    }
+}
+
+/// The user's full flow: pick the second server's row in Settings, click Save;
+/// the app must send `ApplyConfig` carrying that index, the worker must rebuild
+/// its client for it, and the `LoadRoot` that follows must hit the second
+/// server's address — the app's log line (`Ev::Http`) is the proof.
+#[tokio::test]
+async fn saving_with_the_second_row_selected_queries_the_second_server() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let srv2 = start_mock_opds(MockOpdsConfig {
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+        root_path: "/api/v1/opds".to_string(),
+    })
+    .await
+    .expect("second mock opds");
+    let mut cfg = cfg;
+    cfg.servers.push(ServerConfig {
+        name: "Two".to_string(),
+        base_url: format!("http://{}/api/v1/opds", srv2.addr),
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+    });
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    app.settings_open = true;
+    app.settings_draft = cfg.clone();
+    let ctx = egui::Context::default();
+    // Settle the content-sized card, pick the second row, then Save.
+    let out = render(&ctx, &mut app, 4);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Two").expect("second row painted"),
+    );
+    let out = render(&ctx, &mut app, 1);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save painted"),
+    );
+
+    // Drain the Save commands (try_recv consumes them), assert the queue, then
+    // re-send it in order so the worker runs ApplyConfig → LoadRoot → RefreshDevice.
+    let mut queued = Vec::new();
+    while let Ok(cmd) = rx_cmd.try_recv() {
+        queued.push(cmd);
+    }
+    assert_eq!(
+        queued,
+        vec![
+            Cmd::ApplyConfig(cfg.clone(), 1),
+            Cmd::LoadRoot,
+            Cmd::RefreshDevice,
+        ],
+        "Save carries the selected row's index"
+    );
+
+    // Hand the queue to a real worker: its HTTP record proves which server the
+    // root request hit.
+    for cmd in &queued {
+        tx_cmd.send(cmd.clone()).expect("requeue");
+    }
+    let (tx_ev, mut rx_ev) = mpsc::channel(16);
+    tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::Http { url, method, .. } if method == "GET" => {
+                assert!(
+                    url.contains(&srv2.addr.to_string()),
+                    "the first request hit {url}, not the second server"
+                );
+                break;
+            }
+            Ev::Error(msg) => panic!("worker reported an error first: {msg}"),
+            _ => {}
+        }
     }
 }

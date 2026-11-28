@@ -1,4 +1,5 @@
-//! The books pane: root dropdown, search, paging row, and the feed's book rows.
+//! The books pane: server dropdown, root dropdown, search, paging row, and the feed's
+//! book rows.
 
 use armas::prelude::*;
 use egui::Ui;
@@ -25,10 +26,32 @@ impl App {
             .collect();
         let nav_len = self.nav.len();
 
-        // Row 1 is the trail. "Root" is the dropdown trigger; arms' Breadcrumb paints the
+        // Row 1 is the trail. The server picker is left of "Root": picking a server
+        // rebuilds the worker's client for that config entry and reloads its root.
+        // "Root" is the dropdown trigger; arms' Breadcrumb paints the
         // chevron before every item after the first, so the chevron after Root comes from
         // here. Clicking a crumb truncates the trail back to it.
         ui.horizontal(|ui| {
+            let servers = self.cfg.servers.clone();
+            let active = self.active_server;
+            if let Some(i) = crate::ui::server_menu(ui, &servers, active) {
+                self.active_server = i;
+                // The feed belongs to the old server; clear it so the rows of the
+                // new server's root replace them.
+                self.books.clear();
+                self.selected_books.clear();
+                self.total = None;
+                self.per_page = None;
+                self.feed_title = "OPDS".to_string();
+                // The nav/shelf entries are absolute hrefs of the old server; a
+                // click on one opens that URL against the new client and hits the
+                // old host, so drop them until the new root arrives.
+                self.nav.clear();
+                self.shelves.clear();
+                self.restart_trail();
+                self.send(Cmd::SelectServer(i));
+                self.send(Cmd::LoadRoot);
+            }
             let selected = crate::ui::nav_menu(ui, &targets, nav_len);
             ui.label(
                 egui::RichText::new(">")

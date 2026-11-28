@@ -7,11 +7,16 @@ use crate::common::*;
 fn settings_modal_shows_every_config_field() {
     let mut app = app();
     app.settings_open = true;
-    let text = rendered_text_frames(&mut app, 2);
+    app.settings_draft.servers = vec![ServerConfig::default()];
+    let text = rendered_text_frames(&mut app, 4);
     for needle in [
         "Settings",
         "General",
         "Conversion",
+        "OPDS servers",
+        "name",
+        "+",
+        "−",
         "base_url",
         "username",
         "password",
@@ -54,7 +59,20 @@ fn clicking_save_applies_config_and_closes_the_modal() {
     unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
     drain_startup(&mut rx);
     app.settings_open = true;
-    app.settings_draft.opds.username = "saveduser".to_string();
+    app.settings_draft.servers = vec![ServerConfig {
+        name: "Mock".to_string(),
+        base_url: "http://mock/opds".to_string(),
+        username: "saveduser".to_string(),
+        password: String::new(),
+    }];
+    app.nav = vec![Nav {
+        title: "Cat".to_string(),
+        href: "http://old/opds/cat".to_string(),
+    }];
+    app.shelves = vec![Shelf {
+        title: "Shelf".to_string(),
+        href: "http://old/opds/shelf".to_string(),
+    }];
 
     let ctx = egui::Context::default();
     // Settle the content-sized card before clicking the footer.
@@ -66,13 +84,17 @@ fn clicking_save_applies_config_and_closes_the_modal() {
     );
 
     assert!(!app.settings_open, "Save closes the modal");
+    assert!(
+        app.nav.is_empty() && app.shelves.is_empty(),
+        "Save drops the old server's root links"
+    );
     assert_eq!(
-        app.cfg.opds.username, "saveduser",
+        app.cfg.servers[0].username, "saveduser",
         "draft became the applied config"
     );
     assert_eq!(
         rx.try_recv().expect("apply"),
-        Cmd::ApplyConfig(app.cfg.clone())
+        Cmd::ApplyConfig(app.cfg.clone(), 0)
     );
     assert_eq!(rx.try_recv().expect("reload"), Cmd::LoadRoot);
     assert_eq!(rx.try_recv().expect("reprobe"), Cmd::RefreshDevice);
@@ -128,13 +150,17 @@ fn saving_a_cover_size_clamps_it_and_drops_cached_covers() {
     app.save_on_exit();
     let saved = std::fs::read_to_string(&path).expect("config file written at exit");
     assert!(saved.contains("cover_size = 1000"), "{saved}");
-    assert_eq!(rx.try_recv().expect("apply"), Cmd::ApplyConfig(cfg_at_save));
+    assert_eq!(
+        rx.try_recv().expect("apply"),
+        Cmd::ApplyConfig(cfg_at_save, 0)
+    );
 }
 
 #[test]
 fn clicking_a_field_inside_the_modal_keeps_it_open() {
     let mut app = app();
     app.settings_open = true;
+    app.settings_draft.servers = vec![ServerConfig::default()];
     let ctx = egui::Context::default();
     // Settle the content-sized card, so the pointer lands on the field it paints.
     let out = render(&ctx, &mut app, 4);
@@ -209,7 +235,7 @@ fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
         text_center(&out, "Settings").expect("top bar Settings painted again"),
     );
     assert!(app.settings_open, "the modal reopened");
-    app.settings_draft.opds.base_url = String::new();
+    app.settings_draft.servers = vec![ServerConfig::default()];
     let out = render(&ctx, &mut app, 4);
     real_click(
         &ctx,
@@ -218,7 +244,7 @@ fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
     );
     type_text(&ctx, &mut app, "abc");
     assert_eq!(
-        app.settings_draft.opds.base_url, "abc",
+        app.settings_draft.servers[0].base_url, "abc",
         "typing lands in the reopened field"
     );
 
@@ -247,7 +273,7 @@ fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
     );
     assert!(!app.settings_open, "the footer closes the modal");
     assert_eq!(
-        app.cfg.opds.base_url, "abc",
+        app.cfg.servers[0].base_url, "abc",
         "Save applied what the reopened card edited"
     );
     assert!(!app.cfg.optimize.grayscale, "Save applied the checkbox");
@@ -293,7 +319,7 @@ fn backdrop_overlay_settles_to_a_stable_alpha() {
 fn a_split_click_inside_the_card_keeps_the_modal_open() {
     let mut app = app();
     app.settings_open = true;
-    app.settings_draft.opds.base_url = String::new();
+    app.settings_draft.servers = vec![ServerConfig::default()];
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 4);
     let at =
@@ -306,7 +332,7 @@ fn a_split_click_inside_the_card_keeps_the_modal_open() {
     );
     type_text(&ctx, &mut app, "xy");
     assert_eq!(
-        app.settings_draft.opds.base_url, "xy",
+        app.settings_draft.servers[0].base_url, "xy",
         "the split click focused the field"
     );
 }
@@ -356,13 +382,14 @@ fn clicking_the_close_x_closes_the_settings_modal() {
 fn pressing_escape_closes_the_settings_modal() {
     let mut app = app();
     app.settings_open = true;
+    app.settings_draft.servers = vec![ServerConfig::default()];
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 4);
     // The pointer ends up inside the card, the position Escape is read at.
     click(
         &ctx,
         &mut app,
-        text_center(&out, "OPDS server").expect("label painted"),
+        text_center_lowest(&out, "base_url").expect("base_url label painted"),
     );
     assert!(app.settings_open, "the label click kept the modal open");
     press_key(&ctx, &mut app, egui::Key::Escape);
@@ -373,7 +400,7 @@ fn pressing_escape_closes_the_settings_modal() {
 fn typing_into_a_field_edits_the_draft() {
     let mut app = app();
     app.settings_open = true;
-    app.settings_draft.opds.base_url = String::new();
+    app.settings_draft.servers = vec![ServerConfig::default()];
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 4);
     click(
@@ -383,7 +410,7 @@ fn typing_into_a_field_edits_the_draft() {
     );
     type_text(&ctx, &mut app, "abc");
     assert_eq!(
-        app.settings_draft.opds.base_url, "abc",
+        app.settings_draft.servers[0].base_url, "abc",
         "typing lands in the field the click focused"
     );
 }
@@ -392,12 +419,13 @@ fn typing_into_a_field_edits_the_draft() {
 fn clicking_a_card_label_keeps_the_modal_open() {
     let mut app = app();
     app.settings_open = true;
+    app.settings_draft.servers = vec![ServerConfig::default()];
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 4);
     click(
         &ctx,
         &mut app,
-        text_center(&out, "OPDS server").expect("label painted"),
+        text_center_lowest(&out, "base_url").expect("base_url label painted"),
     );
     assert!(
         app.settings_open,
@@ -552,6 +580,7 @@ fn conversion_tab_shows_the_pipeline_switches() {
     let ctx = egui::Context::default();
     let mut app = app();
     app.settings_open = true;
+    app.settings_draft.servers = vec![ServerConfig::default()];
     // The card sizes to its content over the first frames; settle it before clicking,
     // so the pointer lands where the label is painted.
     let out = render(&ctx, &mut app, 4);
@@ -704,6 +733,8 @@ fn conversion_checkboxes_sit_in_two_columns() {
 fn opening_settings_resets_to_the_general_tab() {
     let ctx = egui::Context::default();
     let mut app = app();
+    // The Settings button copies `cfg` into the draft, so the server must be configured.
+    app.cfg.servers = vec![ServerConfig::default()];
     let out = render(&ctx, &mut app, 1);
     click(
         &ctx,
@@ -750,7 +781,12 @@ fn toggles_and_presets_apply_on_save() {
     drain_startup(&mut rx);
     app.settings_open = true;
     // A General-tab edit, to check the tab switch keeps the whole draft.
-    app.settings_draft.opds.base_url = "http://both.tabs/opds".to_string();
+    app.settings_draft.servers = vec![ServerConfig {
+        name: "Both".to_string(),
+        base_url: "http://both.tabs/opds".to_string(),
+        username: String::new(),
+        password: String::new(),
+    }];
 
     let ctx = egui::Context::default();
     // The card sizes to its content over the first frames; settle it before each click.
@@ -788,14 +824,14 @@ fn toggles_and_presets_apply_on_save() {
     );
     assert!(app.cfg.optimize.images, "untouched toggles stay on");
     assert_eq!(
-        app.cfg.opds.base_url, "http://both.tabs/opds",
+        app.cfg.servers[0].base_url, "http://both.tabs/opds",
         "the General tab's draft survives the tab switch"
     );
     match rx.try_recv() {
-        Ok(Cmd::ApplyConfig(c)) => {
+        Ok(Cmd::ApplyConfig(c, _)) => {
             assert_eq!(c.optimize.device, "x3", "worker gets the preset");
             assert_eq!(
-                c.opds.base_url, "http://both.tabs/opds",
+                c.servers[0].base_url, "http://both.tabs/opds",
                 "worker gets the base_url"
             );
         }
@@ -1105,6 +1141,14 @@ fn open_close_cycles_keep_the_form_alive() {
     let ctx = egui::Context::default();
     let client = ctx.input(|i| i.content_rect().height());
     let mut app = app();
+    // The Settings button copies `cfg` into the draft every cycle, so the server
+    // lives in `cfg`. The name keeps the books-pane trigger label off the needle.
+    app.cfg.servers = vec![ServerConfig {
+        name: "Cfg".to_string(),
+        base_url: String::new(),
+        username: String::new(),
+        password: String::new(),
+    }];
     for i in 0..10 {
         let out = render(&ctx, &mut app, 3);
         click(
@@ -1124,22 +1168,22 @@ fn open_close_cycles_keep_the_form_alive() {
 
         // The field paints its current text; an empty field paints its placeholder,
         // so the needle follows what the field shows this cycle.
-        let needle = if app.settings_draft.opds.base_url.is_empty() {
-            "http://host:6060/api/v1/opds"
+        let needle = if app.settings_draft.servers[0].base_url.is_empty() {
+            String::from("http://host:6060/api/v1/opds")
         } else {
-            app.settings_draft.opds.base_url.as_str()
+            app.settings_draft.servers[0].base_url.clone()
         };
-        let field = text_center(&out, needle).expect("base_url field painted");
+        let field = text_center(&out, &needle).expect("base_url field painted");
         click(&ctx, &mut app, field);
         assert!(
             ctx.memory(|m| m.focused()).is_some(),
             "cycle {i}: the click focused a widget"
         );
         if i == 0 {
-            let before = app.settings_draft.opds.base_url.clone();
+            let before = app.settings_draft.servers[0].base_url.clone();
             type_text(&ctx, &mut app, "z");
             assert_eq!(
-                app.settings_draft.opds.base_url,
+                app.settings_draft.servers[0].base_url,
                 format!("{before}z"),
                 "cycle {i}: typing lands in the focused field"
             );
@@ -1199,4 +1243,196 @@ fn conversion_cycles_keep_the_checkboxes_alive() {
             "cycle {i}: the close ✕ closed the modal"
         );
     }
+}
+
+/// The server list panel: clicking a name selects that entry and the right-hand
+/// fields edit it; `+` appends, `−` removes the selection, `▲`/`▼` move it, and
+/// Save applies the reordered list.
+#[test]
+fn server_list_selection_reorder_and_add_apply_on_save() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+    drain_startup(&mut rx);
+    app.settings_open = true;
+    app.settings_draft.servers = vec![
+        ServerConfig {
+            name: "Alpha".to_string(),
+            base_url: "http://a/opds".to_string(),
+            username: String::new(),
+            password: String::new(),
+        },
+        ServerConfig {
+            name: "Bravo".to_string(),
+            base_url: "http://b/opds".to_string(),
+            username: String::new(),
+            password: String::new(),
+        },
+    ];
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+
+    // The rows stack flush like the staging list: the pitch between the Alpha and
+    // Bravo row labels is exactly one row height, no spacing gap.
+    let alpha = text_center(&out, "Alpha").expect("first row painted");
+    let bravo = text_center_lowest(&out, "Bravo").expect("second row painted");
+    assert_eq!(
+        bravo.y - alpha.y,
+        xtesync::ui::ROW_HEIGHT,
+        "server rows are directly adjacent"
+    );
+
+    // Clicking the second name selects it; the fields show its base_url text.
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "Bravo").expect("server row painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    assert!(
+        text_center(&out, "http://b/opds").is_some(),
+        "the fields edit the clicked server"
+    );
+
+    // The selection is row 2, so ▲ swaps Bravo into the first slot.
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "▲").expect("move buttons painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    assert_eq!(
+        app.settings_draft.servers[0].name, "Bravo",
+        "▲ moved the selection up"
+    );
+
+    // + appends and selects the new entry; − removes that selection.
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "+").expect("add button painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    assert_eq!(app.settings_draft.servers.len(), 3, "+ appended a server");
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "−").expect("remove button painted"),
+    );
+    let out = render(&ctx, &mut app, 2);
+    assert_eq!(
+        app.settings_draft.servers.len(),
+        2,
+        "− removed the added server"
+    );
+
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save painted"),
+    );
+    assert_eq!(
+        app.cfg.servers[0].name, "Bravo",
+        "Save applied the reordered list"
+    );
+    // The last selected row is index 1 (+ appended at 2, − removed it, clamping
+    // the selection back to 1), so Save makes that the queried server.
+    assert_eq!(
+        rx.try_recv().expect("apply"),
+        Cmd::ApplyConfig(app.cfg.clone(), 1)
+    );
+}
+
+#[test]
+fn selecting_a_server_row_and_saving_makes_the_app_query_it() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+    drain_startup(&mut rx);
+    app.settings_open = true;
+    app.settings_draft.servers = vec![
+        ServerConfig {
+            name: "Alpha".to_string(),
+            base_url: "http://a/opds".to_string(),
+            username: String::new(),
+            password: String::new(),
+        },
+        ServerConfig {
+            name: "Bravo".to_string(),
+            base_url: "http://b/opds".to_string(),
+            username: String::new(),
+            password: String::new(),
+        },
+    ];
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 4);
+    // Pick the second server in the list, then Save.
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "Bravo").expect("second row painted"),
+    );
+    let out = render(&ctx, &mut app, 1);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Save").expect("Save painted"),
+    );
+
+    assert_eq!(
+        app.active_server, 1,
+        "the row selected in Settings is active"
+    );
+    assert_eq!(
+        rx.try_recv().expect("apply"),
+        Cmd::ApplyConfig(app.cfg.clone(), 1),
+        "the worker rebuilds for the selected server"
+    );
+    assert_eq!(rx.try_recv().expect("reload"), Cmd::LoadRoot);
+}
+
+#[test]
+fn tmp_probe_live_size() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _guard = CFG_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XTESYNC_CONFIG", tmp.path().join("config.toml")) };
+    app.settings_open = true;
+    for i in 0..6u32 {
+        app.settings_draft.servers.push(ServerConfig {
+            name: format!("S{i}"),
+            base_url: format!("http://s{i}/opds"),
+            username: String::new(),
+            password: String::new(),
+        });
+    }
+    let ctx = egui::Context::default();
+    let mut out = egui::FullOutput::default();
+    for _ in 0..6 {
+        out = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1676.0, 993.0),
+                )),
+                ..RawInput::default()
+            },
+            |ctx| app.render(ctx),
+        );
+    }
+    for i in 0..6u32 {
+        if let Some(p) = text_center(&out, &format!("S{i}")) {
+            println!("S{i} at y {p:?}");
+        }
+    }
+    let card = text_center(&out, "Save");
+    println!("Save at {card:?}");
 }

@@ -20,12 +20,15 @@ pub struct Link {
     pub href: String,
     pub mime: String,
     pub title: String,
+    /// RFC 6570 template (`{?query,limit}` in `href`): not directly fetchable.
+    pub templated: bool,
 }
 
 impl Link {
     /// Feed links (OPDS catalogs, any kind) are browsable; file links are not.
+    /// OPDS 2.0 feeds use the `application/opds+json` media type.
     pub fn is_navigation(&self) -> bool {
-        self.mime.contains("application/atom+xml")
+        self.mime.contains("application/atom+xml") || self.mime.contains("application/opds+json")
     }
 
     pub fn is_shelf(&self) -> bool {
@@ -103,12 +106,16 @@ impl Entry {
     }
 
     /// A container entry (shelf, author list, series, …): it points at a sub-feed and
-    /// offers no file. Books keep their acquisition link, so acquisition wins.
+    /// offers no file. Books keep their acquisition link, so acquisition wins; only a
+    /// `subsection` link opens a row, so a book's `related`/`collection` catalog links
+    /// (OpenLibrary author pages, categories) never render it as a shelf.
     pub fn container_link(&self) -> Option<&Link> {
         if self.acquisition().is_some() {
             return None;
         }
-        self.links.iter().find(|l| l.is_navigation())
+        self.links
+            .iter()
+            .find(|l| l.rel == "subsection" && l.is_navigation())
     }
 
     /// The sub-feed to open for a container entry.
@@ -117,12 +124,14 @@ impl Entry {
     }
 
     /// The cover to thumbnail for the book row: Calibre serves the same file under both
-    /// `image` and `image/thumbnail`, so the thumbnail rel is preferred.
+    /// `image` and `image/thumbnail`, so the thumbnail rel is preferred; OpenLibrary
+    /// labels its `images[]` entries with the plain `cover` rel.
     pub fn cover_url(&self) -> Option<String> {
         self.links
             .iter()
             .find(|l| l.rel.ends_with("/image/thumbnail"))
             .or_else(|| self.links.iter().find(|l| l.rel.ends_with("/image")))
+            .or_else(|| self.links.iter().find(|l| l.rel == "cover"))
             .map(|l| l.href.clone())
     }
 }
@@ -145,7 +154,14 @@ impl Feed {
         let mut out: Vec<Nav> = self
             .links
             .iter()
-            .filter(|l| l.is_navigation() && !matches!(l.rel.as_str(), "self" | "start" | "search"))
+            .filter(|l| {
+                l.is_navigation()
+                    && !l.templated
+                    && !matches!(
+                        l.rel.as_str(),
+                        "self" | "start" | "search" | "first" | "prev" | "next" | "last"
+                    )
+            })
             .map(|l| Nav {
                 title: if l.title.is_empty() {
                     humanize_rel(&l.rel)

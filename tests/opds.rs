@@ -3,17 +3,18 @@
 use tempfile::TempDir;
 use url::Url;
 
-use xtesync::config::OpdsConfig;
+use xtesync::config::ServerConfig;
 use xtesync::mock::{MockOpdsConfig, start_mock_opds};
 
-async fn mock_server(user: &str, pass: &str) -> (MockOpdsConfig, OpdsConfig) {
+async fn mock_server(user: &str, pass: &str) -> (MockOpdsConfig, ServerConfig) {
     let cfg = MockOpdsConfig {
         username: user.to_string(),
         password: pass.to_string(),
         root_path: "/api/v1/opds".to_string(),
     };
     let srv = start_mock_opds(cfg.clone()).await.expect("mock opds");
-    let client_cfg = OpdsConfig {
+    let client_cfg = ServerConfig {
+        name: "Mock".to_string(),
         base_url: format!("http://{}/api/v1/opds", srv.addr),
         username: user.to_string(),
         password: pass.to_string(),
@@ -170,7 +171,8 @@ async fn acquisition_download_writes_an_epub_file() {
 #[tokio::test]
 async fn wrong_password_is_a_login_error() {
     let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
-    let bad = OpdsConfig {
+    let bad = ServerConfig {
+        name: "Bad".to_string(),
         base_url: client_cfg.base_url,
         username: "mockuser".to_string(),
         password: "wrong".to_string(),
@@ -259,5 +261,46 @@ async fn book_without_a_cover_advertises_no_link() {
     assert!(
         hobbit.acquisition().is_some(),
         "the book is still downloadable"
+    );
+}
+
+/// The public OpenLibrary OPDS root (no credentials): navigation must load from
+/// its OPDS 2.0 JSON document. Network test, run once with `cargo test -- --ignored`.
+#[tokio::test]
+#[ignore]
+async fn openlibrary_root_loads_navigation() {
+    let cfg = ServerConfig {
+        name: "OpenLibrary".to_string(),
+        base_url: "https://openlibrary.org/opds/".to_string(),
+        username: String::new(),
+        password: String::new(),
+    };
+    let client = xtesync::opds::OpdsClient::new(&cfg).expect("client");
+    let (nav, shelves) = client.browse().await.expect("root navigation");
+    // The shelf link and section groups survive feed rotation; the section
+    // titles rotate with popularity, so assert the stable invariants only.
+    assert!(nav.len() >= 3, "nav = {nav:?}");
+    assert!(
+        nav.iter().any(|n| n.title == "Shelf"),
+        "no shelf link in {nav:?}"
+    );
+    assert!(
+        nav.iter()
+            .all(|n| url::Url::parse(&n.href).is_ok() && !n.href.contains('{')),
+        "every nav entry is a fetchable URL: {nav:?}"
+    );
+    let _ = shelves;
+    // The shelf scenario: opening a section feed loads its books and page size.
+    let section = nav
+        .iter()
+        .find(|n| n.href.contains("search?"))
+        .expect("a section link");
+    let url = Url::parse(&section.href).expect("section url");
+    let sub = client.feed(&url).await.expect("section feed");
+    assert!(!sub.entries.is_empty(), "the section feed must load books");
+    assert_eq!(sub.per_page, Some(25), "the feed advertises its page size");
+    assert!(
+        sub.entries.iter().any(|e| e.cover_url().is_some()),
+        "the section books must expose their covers"
     );
 }

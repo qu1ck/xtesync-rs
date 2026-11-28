@@ -2,15 +2,44 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// OPDS server connection. Password is stored in the config file (mode 0600).
+/// One OPDS server, listed in the books-pane server dropdown in config order.
+/// Password is stored in the config file (mode 0600).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct OpdsConfig {
+pub struct ServerConfig {
+    /// Name shown in the dropdown; `base_url` is the label when this is blank.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
+}
+
+impl ServerConfig {
+    /// The dropdown label: name, else base_url, else "server".
+    pub fn label(&self) -> String {
+        if !self.name.is_empty() {
+            self.name.clone()
+        } else if !self.base_url.is_empty() {
+            self.base_url.clone()
+        } else {
+            "server".to_string()
+        }
+    }
+}
+
+/// The single-server config format: a `[opds]` section, migrated to `[[servers]]` by
+/// `Config::load` so an existing file keeps working.
+#[derive(Deserialize)]
+struct LegacyOpds {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
 }
 
 /// Device access. `manual_host` is the fallback when UDP broadcast discovery fails. It
@@ -170,8 +199,9 @@ impl Default for GuiConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Config {
+    /// Configured OPDS servers, in dropdown order; the first is loaded at startup.
     #[serde(default)]
-    pub opds: OpdsConfig,
+    pub servers: Vec<ServerConfig>,
     #[serde(default)]
     pub device: DeviceConfig,
     #[serde(default)]
@@ -199,8 +229,28 @@ impl Config {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Config =
+        let mut doc: toml::Table =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // A file from the single-server build carries `[opds]`; it seeds the first
+        // server when `[[servers]]` is absent. A file with both: servers wins.
+        let legacy = doc
+            .remove("opds")
+            .map(|v| v.try_into::<LegacyOpds>().map_err(anyhow::Error::msg))
+            .transpose()?;
+        let mut cfg: Config = toml::Value::Table(doc)
+            .try_into()
+            .map_err(anyhow::Error::msg)?;
+        if cfg.servers.is_empty()
+            && let Some(opds) = legacy
+            && !opds.base_url.is_empty()
+        {
+            cfg.servers.push(ServerConfig {
+                name: "Server".to_string(),
+                base_url: opds.base_url,
+                username: opds.username,
+                password: opds.password,
+            });
+        }
         Ok(cfg)
     }
 
@@ -262,12 +312,17 @@ fn expand_home(path: &str, home: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Unit tests that set `$XTESYNC_CONFIG` share this lock; mirrors the `CFG_ENV`
+    /// mutex in `tests/render/common.rs`.
+    static CFG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn defaults_round_trip_through_toml() {
         let cfg = Config::default();
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
         assert_eq!(cfg, back);
+        assert!(cfg.servers.is_empty(), "no servers by default");
         assert_eq!(cfg.device.upload_dir, "/Books");
         assert_eq!(cfg.optimize.device, "x4");
         assert!(cfg.optimize.dither, "dithering defaults to on");
@@ -294,10 +349,39 @@ mod tests {
 
     #[test]
     fn partial_file_fills_missing_keys_with_defaults() {
-        let cfg: Config = toml::from_str("[opds]\nbase_url = \"http://x/opds\"\n").unwrap();
-        assert_eq!(cfg.opds.base_url, "http://x/opds");
-        assert_eq!(cfg.opds.username, "");
+        let cfg: Config =
+            toml::from_str("[[servers]]\nname = \"A\"\nbase_url = \"http://x/opds\"\n").unwrap();
+        assert_eq!(cfg.servers[0].name, "A");
+        assert_eq!(cfg.servers[0].base_url, "http://x/opds");
+        assert_eq!(cfg.servers[0].username, "");
         assert_eq!(cfg.device.upload_dir, "/Books");
+
+        // The server label: name wins, base_url is the fallback, "server" the last.
+        let mut s = ServerConfig::default();
+        assert_eq!(s.label(), "server");
+        s.base_url = "http://b/opds".to_string();
+        assert_eq!(s.label(), "http://b/opds");
+        s.name = "B".to_string();
+        assert_eq!(s.label(), "B");
+    }
+
+    #[test]
+    fn a_legacy_opds_file_seeds_the_first_server() {
+        let _guard = CFG_ENV.lock().expect("CFG_ENV lock");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[opds]\nbase_url = \"http://x/opds\"\nusername = \"u\"\npassword = \"p\"\n",
+        )
+        .expect("write");
+        unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };
+        let cfg = Config::load().expect("load");
+        assert_eq!(cfg.servers.len(), 1, "the legacy [opds] seeds one server");
+        assert_eq!(cfg.servers[0].name, "Server");
+        assert_eq!(cfg.servers[0].base_url, "http://x/opds");
+        assert_eq!(cfg.servers[0].username, "u");
+        assert_eq!(cfg.servers[0].password, "p");
     }
 
     #[test]
@@ -361,7 +445,8 @@ mod tests {
 
     #[test]
     fn missing_config_file_is_created_with_defaults() {
-        // `$XTESYNC_CONFIG` is process-global; no other test here reads the config file.
+        // `$XTESYNC_CONFIG` is process-global; `CFG_ENV` serialises the env tests.
+        let _guard = CFG_ENV.lock().expect("CFG_ENV lock");
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path = tmp.path().join("config.toml");
         unsafe { std::env::set_var("XTESYNC_CONFIG", &path) };

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use xtesync::app::{App, Cmd, Ev, worker};
-use xtesync::config::Config;
+use xtesync::config::{Config, ServerConfig};
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 use xtesync::opds::{Entry, Link};
 
@@ -43,9 +43,12 @@ async fn fixtures() -> (Config, Vec<SocketAddr>, TempDir) {
 
     let mut cfg = Config::default();
     cfg.device.manual_host = dev.http_addr.to_string();
-    cfg.opds.base_url = format!("http://{}/api/v1/opds", srv.addr);
-    cfg.opds.username = "mockuser".to_string();
-    cfg.opds.password = "mockpass".to_string();
+    cfg.servers = vec![ServerConfig {
+        name: "Mock".to_string(),
+        base_url: format!("http://{}/api/v1/opds", srv.addr),
+        username: "mockuser".to_string(),
+        password: "mockpass".to_string(),
+    }];
     cfg.paths.staging_dir = tmp.path().join("staging").to_string_lossy().to_string();
     (cfg, vec![SocketAddr::from(([127, 0, 0, 1], 59999))], tmp)
 }
@@ -203,10 +206,15 @@ async fn discovered_mock_lists_files_on_the_http_port_it_reports() {
     })
     .await
     .expect("mock opds");
-    let mut cfg = Config::default();
-    cfg.opds.base_url = format!("http://{}/api/v1/opds", srv.addr);
-    cfg.opds.username = "mockuser".to_string();
-    cfg.opds.password = "mockpass".to_string();
+    let cfg = Config {
+        servers: vec![ServerConfig {
+            name: "Mock".to_string(),
+            base_url: format!("http://{}/api/v1/opds", srv.addr),
+            username: "mockuser".to_string(),
+            password: "mockpass".to_string(),
+        }],
+        ..Default::default()
+    };
     let targets = vec![SocketAddr::from(([127, 0, 0, 1], dev.udp_addr.port()))];
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, rx_ev) = mpsc::channel(32);
@@ -256,6 +264,7 @@ fn cover_book(base: &str, id: u32) -> Entry {
             href: format!("{base}/{id}/cover"),
             mime: "image/jpeg".to_string(),
             title: String::new(),
+            templated: false,
         }],
         num_entries: None,
     }
@@ -264,7 +273,7 @@ fn cover_book(base: &str, id: u32) -> Entry {
 #[tokio::test]
 async fn a_full_page_of_books_fetches_every_advertised_cover() {
     let (cfg, targets, _tmp) = fixtures().await;
-    let base = cfg.opds.base_url.clone();
+    let base = cfg.servers[0].base_url.clone();
     let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
     let (tx_ev, rx_ev) = mpsc::channel(32);
     tokio::spawn(worker(cfg.clone(), targets, rx_cmd, tx_ev, tx_cmd.clone()));

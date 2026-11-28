@@ -78,6 +78,11 @@ fn three_panes_show_root_menu_books_and_device() {
         "second book row missing:\n{text}"
     );
     assert!(text.contains("X4"), "device model missing:\n{text}");
+    // The default config has no servers, so the picker shows its empty trigger.
+    assert!(
+        text.contains("no server"),
+        "server trigger missing on empty config:\n{text}"
+    );
     assert!(text.contains("Books"), "device folder missing:\n{text}");
     assert!(text.contains("Dune.epub"), "device file missing:\n{text}");
     assert!(text.contains("Search books"), "search box missing:\n{text}");
@@ -318,6 +323,7 @@ fn every_text_field_placeholder_is_muted_in_the_dark_theme() {
     };
     let mut app = app();
     app.settings_open = true;
+    app.settings_draft.servers = vec![ServerConfig::default()];
     // Empty fields paint their hints: the defaults fill `upload_dir` and `staging_dir`.
     app.settings_draft.device.upload_dir = String::new();
     app.settings_draft.paths.staging_dir = String::new();
@@ -467,6 +473,7 @@ fn cover_row_places_title_first_cover_right_and_middle_span() {
         href: "http://opds.local/covers/1.jpg".to_string(),
         mime: "image/jpeg".to_string(),
         title: String::new(),
+        templated: false,
     });
     let url = entry.cover_url().expect("cover link");
     let image = xtesync::covers::thumbnail(
@@ -484,6 +491,7 @@ fn cover_row_places_title_first_cover_right_and_middle_span() {
         href: "http://opds.local/covers/2.jpg".to_string(),
         mime: "image/jpeg".to_string(),
         title: String::new(),
+        templated: false,
     });
     let url2 = short.cover_url().expect("cover link");
     app.covers.insert(
@@ -622,6 +630,7 @@ fn rows_are_only_as_tall_as_their_content() {
         href: "http://opds.local/covers/short.jpg".to_string(),
         mime: "image/jpeg".to_string(),
         title: String::new(),
+        templated: false,
     });
     let mut feed_row = author_entry("Andy Weir");
     feed_row.links.push(Link {
@@ -629,6 +638,7 @@ fn rows_are_only_as_tall_as_their_content() {
         href: "http://opds.local/covers/feed.jpg".to_string(),
         mime: "image/jpeg".to_string(),
         title: String::new(),
+        templated: false,
     });
     for (url, seed) in [("short", 1), ("feed", 3)] {
         app.covers.insert(
@@ -953,6 +963,7 @@ fn clicking_a_book_row_ticks_it_and_the_open_button_does_not() {
         href: "http://opds.local/shelf/2".to_string(),
         mime: "application/atom+xml;profile=opds-catalog;kind=acquisition".to_string(),
         title: String::new(),
+        templated: false,
     }];
     app.apply_event(Ev::Feed {
         title: "Sci-Fi".to_string(),
@@ -1192,4 +1203,76 @@ fn a_row_shrinks_back_to_its_content_when_the_feed_changes() {
             "row {i} on page 2 is as tall as the same book in a fresh app: page2 {page2:?} vs control {control_h:?}"
         );
     }
+}
+
+/// The server dropdown: its trigger sits left of `Root`, the menu lists the servers in
+/// config order with the active one marked, and a pick sends `Cmd::SelectServer` and
+/// reloads the root.
+#[test]
+fn server_dropdown_shows_names_in_config_order_and_picks_one() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.cfg.servers = vec![
+        ServerConfig {
+            name: "Alpha".to_string(),
+            base_url: "http://opds.local/alpha".to_string(),
+            username: String::new(),
+            password: String::new(),
+        },
+        ServerConfig {
+            name: "Bravo".to_string(),
+            base_url: "http://opds.local/bravo".to_string(),
+            username: String::new(),
+            password: String::new(),
+        },
+    ];
+    let ctx = egui::Context::default();
+    // The root dropdown is populated with Alpha's absolute links; switching
+    // servers must drop them so a click can't open the old host.
+    app.nav = vec![Nav {
+        title: "Cat".to_string(),
+        href: "http://opds.local/alpha/cat".to_string(),
+    }];
+    app.shelves = vec![Shelf {
+        title: "Shelf".to_string(),
+        href: "http://opds.local/alpha/shelf".to_string(),
+    }];
+    let out = render(&ctx, &mut app, 2);
+    let trigger = text_center(&out, "Alpha").expect("active server name painted on trigger");
+    let root = text_center(&out, "Root").expect("Root trigger painted");
+    assert!(
+        trigger.x < root.x,
+        "the server picker sits left of Root: trigger {trigger:?}, Root {root:?}"
+    );
+
+    click(&ctx, &mut app, trigger);
+    let out = render(&ctx, &mut app, 2);
+    let rows = text_rects_out(&out);
+    let alpha = rows
+        .iter()
+        .find(|(_, t, _)| t == "✓ Alpha")
+        .expect("active row marked with a check");
+    let bravo = rows
+        .iter()
+        .find(|(_, t, _)| t == "Bravo")
+        .expect("second server row painted");
+    assert!(
+        alpha.0.min.y < bravo.0.min.y,
+        "menu rows follow config order: Alpha {alpha:?}, Bravo {bravo:?}"
+    );
+
+    click(
+        &ctx,
+        &mut app,
+        text_center_lowest(&out, "Bravo").expect("Bravo row painted"),
+    );
+    assert_eq!(app.active_server, 1, "the pick updates the active server");
+    assert!(
+        app.nav.is_empty() && app.shelves.is_empty(),
+        "the switch drops the old server's root links"
+    );
+    assert_eq!(recv_cmd(&mut rx), Cmd::SelectServer(1));
+    assert_eq!(recv_cmd(&mut rx), Cmd::LoadRoot);
 }

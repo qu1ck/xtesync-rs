@@ -4,7 +4,7 @@
 pub use egui::{RawInput, Vec2};
 pub use tokio::sync::mpsc;
 pub use xtesync::app::{App, Cmd, Ev, SettingsTab, StagedFile};
-pub use xtesync::config::Config;
+pub use xtesync::config::{Config, ServerConfig};
 pub use xtesync::device::{DeviceStatus, FileEntry};
 pub use xtesync::opds::{Entry, Link, Nav, Shelf};
 
@@ -22,6 +22,7 @@ pub fn book(title: &str, author: &str) -> Entry {
             href: format!("http://opds.local/books/{title}.epub"),
             mime: "application/epub+zip".to_string(),
             title: String::new(),
+            templated: false,
         }],
         num_entries: None,
     }
@@ -40,6 +41,7 @@ pub fn book_with_cover(title: &str, author: &str) -> Entry {
         href: format!("http://opds.local/covers/{title}.jpg"),
         mime: "image/jpeg".to_string(),
         title: String::new(),
+        templated: false,
     });
     e
 }
@@ -434,6 +436,7 @@ pub fn author_entry(name: &str) -> Entry {
             href: format!("http://opds.local/catalog?author={name}"),
             mime: "application/atom+xml;profile=opds-catalog;kind=acquisition".to_string(),
             title: String::new(),
+            templated: false,
         }],
         num_entries: None,
     }

@@ -78,6 +78,12 @@ pub struct App {
     pub settings_open: bool,
     /// Which Settings tab is showing; reset to `General` when the modal opens.
     pub settings_tab: SettingsTab,
+    /// Server index in `cfg.servers` for the books-pane server dropdown; startup
+    /// loads the first server, so this starts at 0.
+    pub active_server: usize,
+    /// Which `settings_draft.servers` entry the Settings General tab edits on the
+    /// right; resets to 0 when the modal opens.
+    pub settings_server: usize,
     /// Frame counter, bumped in `render`; the opening frame is recorded on
     /// `settings_opened_frame` so the backdrop/Escape check ignores it.
     pub frame: usize,
@@ -185,6 +191,8 @@ impl App {
             settings_draft: cfg,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            active_server: 0,
+            settings_server: 0,
             settings_opened_frame: 0,
             new_folder_open: false,
             new_folder_name: String::new(),
@@ -485,6 +493,7 @@ impl App {
                     .clicked()
                 {
                     self.settings_draft = self.cfg.clone();
+                    self.settings_server = 0;
                     self.cover_size_text = self.cfg.cover_size().to_string();
                     self.settings_open = true;
                     self.settings_tab = SettingsTab::General;

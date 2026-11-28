@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use xtesync::app::{App, worker};
-use xtesync::config::{Config, OpdsConfig};
+use xtesync::config::{Config, ServerConfig};
 use xtesync::device::DeviceClient;
 use xtesync::discovery::{DISCOVERY_PORT, Via, broadcast_targets, discover, resolve_device};
 use xtesync::flag;
@@ -31,14 +31,18 @@ fn main() -> Result<()> {
     if let Some(host) = flag(&args, "--device") {
         cfg.device.manual_host = host;
     }
+    // `--opds/--user/--pass` edit the first server, added when the config has none.
+    if cfg.servers.is_empty() {
+        cfg.servers.push(ServerConfig::default());
+    }
     if let Some(url) = flag(&args, "--opds") {
-        cfg.opds.base_url = url;
+        cfg.servers[0].base_url = url;
     }
     if let Some(user) = flag(&args, "--user") {
-        cfg.opds.username = user;
+        cfg.servers[0].username = user;
     }
     if let Some(pass) = flag(&args, "--pass") {
-        cfg.opds.password = pass;
+        cfg.servers[0].password = pass;
     }
 
     // QA hook: `--quit-after SECS` closes the window on a timer, so a run without a
@@ -198,7 +202,8 @@ async fn smoke() -> Result<()> {
         root_path: "/api/v1/opds".to_string(),
     })
     .await?;
-    let opds_cfg = OpdsConfig {
+    let opds_cfg = ServerConfig {
+        name: "Mock".to_string(),
         base_url: format!("http://{}/api/v1/opds", srv.addr),
         username: "mockuser".to_string(),
         password: "mockpass".to_string(),
