@@ -91,6 +91,9 @@ impl Entry {
             "application/x-fictionbook+xml" | "application/x-fictionbook" => "fb2",
             "application/pdf" => "pdf",
             "application/x-mobipocket-ebook" => "mobi",
+            // Grimmory labels both azw and azw3 Kindle files
+            // application/vnd.amazon.ebook; azw3 is the modern KF8 format.
+            "application/vnd.amazon.ebook" => "azw3",
             "text/plain" => "txt",
             _ => "bin",
         };

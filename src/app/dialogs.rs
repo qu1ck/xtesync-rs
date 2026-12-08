@@ -375,7 +375,9 @@ impl App {
         }
     }
 
-    /// Conversion progress popup: the step the worker reported last, a progress bar
+    /// Conversion progress popup: the step the worker reported last — clamped to a
+    /// fixed five-line block, ellipsized past that ([`crate::ui::progress_line`]) so
+    /// the card never resizes as book names vary in length — a progress bar
     /// for the whole batch, and `Cancel conversion`. Cancel sends
     /// `Cmd::CancelConvert`; the book in flight finishes, the batch stops, and the
     /// `Ev::Converted` that closes the popup opens the summary. The pipeline never
@@ -398,7 +400,7 @@ impl App {
             |ui, _| {
                 let step = ui
                     .vertical(|ui| {
-                        ui.label(self.convert_text.clone());
+                        crate::ui::progress_line(ui, &self.convert_text);
                         ui.add_space(6.0);
                         ui.add(
                             egui::ProgressBar::new(self.convert_fraction)
@@ -417,13 +419,14 @@ impl App {
     }
 
     /// Transfer progress popup: for a download or upload batch, the per-book line
-    /// the worker reported last above a progress bar for the whole batch. The
-    /// batch can only be left by cancelling it: every dismissal — the primary
-    /// button ("Cancel download"/"Cancel upload"), Cancel, ✕, Escape, the
-    /// backdrop — sends `Cmd::CancelTransfer`; the worker stops after the current
-    /// book, and the batch's terminal event (`Ev::Staged`, `Ev::Uploaded`, or the
-    /// failure event) is what closes the popup. The status bar mirrors each book's
-    /// line while it runs.
+    /// the worker reported last — clamped to a fixed five-line block, ellipsized
+    /// past that ([`crate::ui::progress_line`]) — above a progress bar for the
+    /// whole batch. The batch can only be left by cancelling it: every dismissal —
+    /// the primary button ("Cancel download"/"Cancel upload"), Cancel, ✕, Escape,
+    /// the backdrop — sends `Cmd::CancelTransfer`; the worker stops after the
+    /// current book, and the batch's terminal event (`Ev::Staged`, `Ev::Uploaded`,
+    /// or the failure event) is what closes the popup. The status bar mirrors each
+    /// book's line while it runs.
     pub(crate) fn render_transfer_progress(&mut self, ctx: &Context) {
         if !self.transfer_popup {
             return;
@@ -442,7 +445,7 @@ impl App {
             |ui, _| {
                 let step = ui
                     .vertical(|ui| {
-                        ui.label(self.transfer_text.clone());
+                        crate::ui::progress_line(ui, &self.transfer_text);
                         ui.add_space(6.0);
                         ui.add(
                             egui::ProgressBar::new(self.transfer_fraction)

@@ -250,6 +250,10 @@ fn scan_staging(dir: &Path) -> std::io::Result<Vec<StagedFile>> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
+                // The download manifest is collision bookkeeping, not a staged book.
+                if entry.file_name() == crate::opds::client::DOWNLOAD_MANIFEST {
+                    continue;
+                }
                 files.push(StagedFile {
                     name: entry.file_name().to_string_lossy().to_string(),
                     size: entry.metadata()?.len(),
@@ -287,8 +291,24 @@ async fn refetch_listing(
     }
 }
 
+/// A batch's per-book lines in one string: at most three of them, then a
+/// `+N more` count. A notification listing every book of a long batch would be
+/// a wall of text; the summary's own counts already carry the result.
+fn join_books(items: &[String], sep: &str) -> String {
+    const MAX_LISTED: usize = 3;
+    if items.len() <= MAX_LISTED {
+        return items.join(sep);
+    }
+    format!(
+        "{} +{} more",
+        items[..MAX_LISTED].join(sep),
+        items.len() - MAX_LISTED
+    )
+}
+
 /// The batch summary shared by the download and upload commands: all ok → `ok(n)`,
 /// all failed → the joined failures, partial → `"{n} {word}, {f} failed: …"`.
+/// Book lists are abbreviated by [`join_books`].
 fn batch_msg(
     done: &[String],
     fails: &[String],
@@ -297,8 +317,8 @@ fn batch_msg(
 ) -> String {
     match (done.len(), fails.len()) {
         (n, 0) => ok(n),
-        (0, _) => fails.join("; "),
-        (n, f) => format!("{n} {word}, {f} failed: {}", fails.join("; ")),
+        (0, _) => join_books(fails, "; "),
+        (n, f) => format!("{n} {word}, {f} failed: {}", join_books(fails, "; ")),
     }
 }
 
@@ -307,7 +327,11 @@ fn batch_msg(
 fn cancelled_msg(word: &str, done: &[String], fails: &[String]) -> String {
     let mut msg = format!("{word} cancelled, {} books done", done.len());
     if !fails.is_empty() {
-        msg.push_str(&format!("; {} failed: {}", fails.len(), fails.join("; ")));
+        msg.push_str(&format!(
+            "; {} failed: {}",
+            fails.len(),
+            join_books(fails, "; ")
+        ));
     }
     msg
 }
@@ -542,7 +566,15 @@ async fn run(
                 )
                 .await;
                 match result {
-                    Ok(path) => done.push(format!("{}", path.display())),
+                    // The summary says "to staging", so the entry is the file
+                    // name: the full path would repeat the directory per book.
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        done.push(name);
+                    }
                     Err(e) => fails.push(format!("{}: {e}", entry.title)),
                 }
             }
@@ -558,7 +590,10 @@ async fn run(
                 cancelled_msg("download", &done, &fails)
             } else {
                 batch_msg(&done, &fails, "downloaded", |n| {
-                    format!("downloaded {n} books to staging: {}", done.join(", "))
+                    format!(
+                        "downloaded {n} books to staging: {}",
+                        join_books(&done, ", ")
+                    )
                 })
             };
             if done.is_empty() && !cancelled_batch {
@@ -662,7 +697,7 @@ async fn run(
                 format!(
                     "{removed} deleted, {} failed: {}",
                     fails.len(),
-                    fails.join("; ")
+                    join_books(&fails, "; ")
                 )
             };
             Ev::Staged { files, msg }
@@ -716,7 +751,9 @@ async fn run(
                 )
                 .await;
                 match result {
-                    Ok(msg) => done.push(format!("{} ({msg})", f.name)),
+                    // The device's reply repeats the file name ("File uploaded
+                    // successfully: …"), so the entry is the name alone.
+                    Ok(_) => done.push(f.name),
                     Err(e) => fails.push(format!("upload of {} failed: {e}", f.name)),
                 }
             }
@@ -728,7 +765,7 @@ async fn run(
                 cancelled_msg("upload", &done, &fails)
             } else {
                 batch_msg(&done, &fails, "uploaded", |n| {
-                    format!("uploaded {n} books to {dest}: {}", done.join(", "))
+                    format!("uploaded {n} books to {dest}: {}", join_books(&done, ", "))
                 })
             };
             if done.is_empty() && !cancelled_batch {

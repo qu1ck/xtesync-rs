@@ -638,6 +638,28 @@ mod tests {
     }
 
     #[test]
+    fn azw3_acquisition_names_the_azw3_extension() {
+        // Grimmory's download href carries no filename, so the extension comes
+        // from the MIME type it puts on the acquisition link.
+        let entry = Entry {
+            id: "urn:booklore:book:9".to_string(),
+            title: "The Stand".to_string(),
+            author: String::new(),
+            updated: String::new(),
+            summary: String::new(),
+            links: vec![Link {
+                rel: "http://opds-spec.org/acquisition".to_string(),
+                href: "http://opds.local:6060/api/v1/opds/9/download?fileId=3".to_string(),
+                mime: "application/vnd.amazon.ebook".to_string(),
+                title: "AZW3".to_string(),
+                templated: false,
+            }],
+            num_entries: None,
+        };
+        assert_eq!(entry.download_name().unwrap(), "The Stand.azw3");
+    }
+
+    #[test]
     fn resolves_relative_links_against_feed_url() {
         let base = Url::parse("http://opds.local:6060/api/v1/opds/shelf/12345").unwrap();
         let u = resolve(&base, "/api/v1/opds/book/1/download").unwrap();

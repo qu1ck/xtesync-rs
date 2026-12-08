@@ -977,6 +977,33 @@ fn conversion_progress_toasts_only_on_errors() {
 }
 
 #[test]
+fn toasts_cut_long_text_the_status_bar_keeps() {
+    let mut app = app();
+    // A message no toast should ever paint whole: a short head, a long body,
+    // a tail.
+    let long = format!(
+        "bad feed url https://example.com/{}: connection reset",
+        "a".repeat(120)
+    );
+    app.apply_event(Ev::Error(long.clone()));
+    let text = rendered_text_frames(&mut app, 2);
+    // The status bar keeps the full message — exactly one copy of the whole
+    // string, which also proves the toast did not paint it a second time.
+    assert_eq!(
+        text.matches(long.as_str()).count(),
+        1,
+        "the status bar shows the full text:\n{text}"
+    );
+    // The toast only shows the head, cut with an ellipsis.
+    let head: String = long.chars().take(100).collect();
+    let cut = format!("{head}…");
+    assert!(
+        text.contains(cut.as_str()),
+        "the toast shows the cut head:\n{text}"
+    );
+}
+
+#[test]
 fn convert_button_opens_the_progress_popup() {
     let ctx = egui::Context::default();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1220,17 +1247,33 @@ fn modal_cards_size_to_their_content() {
         client.height()
     );
 
-    // The conversion progress popup is one line above a bar.
+    // The conversion progress popup reserves a fixed five-line block for the
+    // book line and ellipsizes past it, so the card never resizes as the name
+    // length varies.
     let ctx_b = egui::Context::default();
     let mut app_b = app();
     app_b.convert_active = true;
-    app_b.convert_text = "Book 1/2 [A], step 7/20: images: 2/3 converted".to_string();
     app_b.convert_fraction = 0.35;
+    app_b.convert_text = "Book 1/2 [A], step 7/20: images: 2/3 converted".to_string();
     let out_b = render(&ctx_b, &mut app_b, 20);
-    let card_b = card_height(&out_b, "Converting", "Cancel conversion");
+    let card_short = card_height(&out_b, "Converting", "Cancel conversion");
+
+    let long_name = "L".repeat(2000);
+    app_b.convert_text = format!("Book 1/2 [{long_name}], step 7/20: images: 2/3 converted");
+    let out_b = render(&ctx_b, &mut app_b, 20);
+    let card_long = card_height(&out_b, "Converting", "Cancel conversion");
     assert!(
-        card_b < 250.0,
-        "the progress popup must size to its single step line: card {card_b}"
+        (card_short - card_long).abs() < 1.0,
+        "the progress popup must keep its size across name lengths: short {card_short}, long {card_long}"
+    );
+    let text = painted_text(&out_b);
+    assert!(
+        text.contains('…'),
+        "the over-long name is ellipsized:\n{text}"
+    );
+    assert!(
+        !text.contains(long_name.as_str()),
+        "the full long name must not paint:\n{text}"
     );
 
     // The new-folder prompt is one input row.

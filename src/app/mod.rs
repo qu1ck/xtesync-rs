@@ -217,6 +217,20 @@ pub struct App {
     pub transfer_opened: usize,
     toasts: ToastManager,
 }
+
+/// The toast copy of a message: the status bar keeps the full text, while a
+/// toast never shows more than a short line. Anything longer — a URL, a path,
+/// an error chain — is cut here; the batch summaries already abbreviate their
+/// book lists in the worker, so this is the backstop for the rest.
+const TOAST_MAX_CHARS: usize = 100;
+
+fn toast_text(msg: &str) -> String {
+    if msg.chars().count() <= TOAST_MAX_CHARS {
+        return msg.to_string();
+    }
+    let head: String = msg.chars().take(TOAST_MAX_CHARS).collect();
+    format!("{head}…")
+}
 impl App {
     pub fn new(tx: mpsc::UnboundedSender<Cmd>, rx: mpsc::Receiver<Ev>, cfg: Config) -> Self {
         let upload_dir = cfg.device.upload_dir.clone();
@@ -509,7 +523,7 @@ impl App {
             Ev::Uploaded { dest, files, msg } => {
                 self.device_tree.insert(dest, files);
                 self.status_line = msg.clone();
-                self.toasts.toast(msg);
+                self.toasts.toast(toast_text(&msg));
                 self.busy = false;
                 self.end_transfer();
             }
@@ -523,7 +537,7 @@ impl App {
                     self.status_line = format!("{n} staged");
                 } else {
                     self.status_line = msg.clone();
-                    self.toasts.toast(msg);
+                    self.toasts.toast(toast_text(&msg));
                 }
                 self.busy = false;
                 self.end_transfer();
@@ -559,7 +573,7 @@ impl App {
                 // progress popup; a toast for every book is noise. Errors stay
                 // toasts via `Ev::Error`.
                 if !(msg.starts_with("converted ") || msg.starts_with("conversion ")) {
-                    self.toasts.toast(msg);
+                    self.toasts.toast(toast_text(&msg));
                 }
                 // A device download lands in the staging dir, so the scan refreshes.
                 if self.status_line.starts_with("downloaded ") {
@@ -569,12 +583,12 @@ impl App {
             }
             Ev::Warn(msg) => {
                 self.status_line = msg.clone();
-                self.toasts.toast(msg);
+                self.toasts.toast(toast_text(&msg));
                 self.end_transfer();
             }
             Ev::Error(msg) => {
                 self.status_line = msg.clone();
-                self.toasts.error(msg);
+                self.toasts.error(toast_text(&msg));
                 self.busy = false;
                 self.end_transfer();
             }

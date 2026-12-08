@@ -169,6 +169,75 @@ async fn acquisition_download_writes_an_epub_file() {
 }
 
 #[tokio::test]
+async fn same_named_books_do_not_overwrite_each_other() {
+    let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
+    let client = xtesync::opds::OpdsClient::new(&client_cfg).expect("client");
+    let books_url = Url::parse(&format!("{}/catalog?page=1&size=50", client_cfg.base_url))
+        .expect("catalog url");
+    let books = client.feed(&books_url).await.expect("catalog feed");
+    let dune = books
+        .entries
+        .iter()
+        .find(|e| e.title == "Dune")
+        .expect("Dune entry")
+        .clone();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let first = client.download(&dune, tmp.path()).await.expect("download");
+    assert_eq!(first.file_name().unwrap().to_string_lossy(), "Dune.epub");
+
+    // The same entry again replaces its own file instead of stacking a suffix.
+    let again = client
+        .download(&dune, tmp.path())
+        .await
+        .expect("re-download");
+    assert_eq!(again.file_name().unwrap().to_string_lossy(), "Dune.epub");
+
+    // Another entry with the same title: the authors tell them apart.
+    let mut other_author = dune.clone();
+    other_author.id = "urn:booklore:book:99".to_string();
+    other_author.author = "Brian Herbert".to_string();
+    let brian = client
+        .download(&other_author, tmp.path())
+        .await
+        .expect("download");
+    assert_eq!(
+        brian.file_name().unwrap().to_string_lossy(),
+        "Dune - Brian Herbert.epub"
+    );
+
+    // Another entry, same title and author: the number suffix separates them.
+    let mut same_author = dune.clone();
+    same_author.id = "urn:booklore:book:98".to_string();
+    let numbered = client
+        .download(&same_author, tmp.path())
+        .await
+        .expect("download");
+    assert_eq!(
+        numbered.file_name().unwrap().to_string_lossy(),
+        "Dune (2).epub"
+    );
+
+    let staged: Vec<String> = std::fs::read_dir(tmp.path())
+        .expect("read staging")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != ".downloads.json")
+        .collect();
+    assert_eq!(staged.len(), 3, "three distinct files coexist: {staged:?}");
+    for name in ["Dune.epub", "Dune - Brian Herbert.epub", "Dune (2).epub"] {
+        assert!(
+            staged.contains(&name.to_string()),
+            "{name} missing: {staged:?}"
+        );
+    }
+    assert!(
+        tmp.path().join(".downloads.json").is_file(),
+        "the manifest records the downloads"
+    );
+}
+
+#[tokio::test]
 async fn wrong_password_is_a_login_error() {
     let (_cfg, client_cfg) = mock_server("mockuser", "mockpass").await;
     let bad = ServerConfig {

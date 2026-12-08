@@ -345,6 +345,74 @@ async fn download_and_upload_batches_stream_per_book_progress() {
     );
 }
 
+/// A batch summary never lists more than three books: the message names the
+/// first three and counts the rest, so a long batch stays one short line.
+/// Downloads name the staged files, uploads the local file names — never the
+/// device's reply text.
+#[tokio::test]
+async fn batch_summaries_abbreviate_long_book_lists() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let base = cfg.servers[0].base_url.clone();
+    let staging = cfg.staging_dir();
+    // Four staged books for the upload half; the sorted scan lists them A..D.
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    for name in ["A.epub", "B.epub", "C.epub", "D.epub"] {
+        std::fs::write(staging.join(name), b"PK").expect("staged book");
+    }
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(64);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    // The catalog's four books, in the mock's order.
+    tx_cmd
+        .send(Cmd::OpenFeed {
+            url: format!("{base}/catalog?page=1&size=50"),
+            title: "All books".to_string(),
+        })
+        .expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Feed { .. } => {}
+        other => panic!("expected Feed, got {other:?}"),
+    }
+
+    // The download batch: four books, the summary lists three and counts the rest.
+    tx_cmd
+        .send(Cmd::DownloadSelected(vec![0, 1, 2, 3]))
+        .expect("send");
+    loop {
+        if let Ev::Staged { msg, .. } = rx_ev.recv().await.expect("events") {
+            assert_eq!(
+                msg,
+                "downloaded 4 books to staging: Dune.epub, \
+                 Neuromancer.epub, Foundation.epub +1 more",
+                "{msg}"
+            );
+            break;
+        }
+    }
+
+    // The upload batch: the sorted scan lists A..D ahead of the downloads, so
+    // the first four indexes are the four written above.
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceStatus(_) => {}
+        other => panic!("expected DeviceStatus, got {other:?}"),
+    }
+    tx_cmd
+        .send(Cmd::UploadStaged(vec![0, 1, 2, 3], "/Books".to_string()))
+        .expect("send");
+    loop {
+        if let Ev::Uploaded { msg, .. } = rx_ev.recv().await.expect("events") {
+            assert_eq!(
+                msg, "uploaded 4 books to /Books: A.epub, B.epub, C.epub +1 more",
+                "{msg}"
+            );
+            break;
+        }
+    }
+}
+
 /// `Cmd::CancelTransfer` is drained while the running book's transfer is in
 /// flight: that book finishes (the transfer future is never dropped mid-byte),
 /// the batch stops before the next book, and the terminal event carries the

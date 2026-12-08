@@ -4,12 +4,14 @@
 pub mod buttons;
 pub mod modal;
 pub mod nav_menu;
+pub mod progress;
 pub mod selection;
 pub mod text_field;
 
 pub use buttons::{small_button, small_secondary};
 pub use modal::{ModalAction, ModalOutcome, ModalSpec, modal};
 pub use nav_menu::{nav_menu, server_menu};
+pub use progress::{PROGRESS_LINES, progress_line};
 pub use selection::{
     ROW_HEIGHT, ROW_PADDING, ROW_RADIUS, paint_row, row_fill, row_stroke, selection_blue,
 };
