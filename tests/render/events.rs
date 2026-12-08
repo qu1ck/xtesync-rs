@@ -79,3 +79,81 @@ fn an_error_event_shows_the_message_in_the_status_line() {
     assert!(app.status_line.contains("400"), "{}", app.status_line);
     assert!(!app.busy, "an error ends the busy state");
 }
+
+/// Regression for the "stuck during conversion" bug: the worker streams
+/// `Ev::ConversionProgress` events slowly, and the first one drains `pending`
+/// to 0 (the worker self-queues `ConvertStep`, which never passes through
+/// `send`). A frame loop that only repaints while `pending > 0` sleeps between
+/// progress events, so the UI stops updating until an unrelated window event —
+/// a mouse move — wakes it. The heartbeat must keep running while
+/// `convert_active`.
+#[test]
+fn a_running_conversion_keeps_requesting_repaints_without_input() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    // What the Convert button does: queue the command and open the popup.
+    app.send(Cmd::ConvertStaged);
+    app.convert_active = true;
+    // The worker's first progress event has already been drained, so `pending`
+    // is back to 0 while the batch is still running.
+    app.pending = 0;
+
+    // The first pass absorbs egui's initial outstanding repaint request, so the
+    // second pass starts clean, where only the heartbeat can schedule a repaint.
+    let _ = ctx.run(RawInput::default(), |ctx| app.schedule_repaints(ctx, 0));
+    let mut repaints = false;
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        app.schedule_repaints(ctx, 0);
+        repaints = ctx.has_requested_repaint();
+    });
+    assert!(
+        repaints,
+        "a conversion in flight must keep the frame loop repainting; \
+         otherwise the event loop sleeps between progress events"
+    );
+}
+
+/// The transfer half of the heartbeat regression: a download/upload batch streams
+/// `Ev::TransferProgress` per book while `pending` drains to 0 after the first of
+/// them, so `transfer_active` must keep the frame loop repainting.
+#[test]
+fn a_running_transfer_keeps_requesting_repaints_without_input() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    // What the download click does: queue the command and set the batch flag.
+    app.send(Cmd::DownloadSelected(vec![0]));
+    app.transfer_active = true;
+    // The worker's first progress event has already been drained, so `pending`
+    // is back to 0 while the batch is still running.
+    app.pending = 0;
+
+    let _ = ctx.run(RawInput::default(), |ctx| app.schedule_repaints(ctx, 0));
+    let mut repaints = false;
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        app.schedule_repaints(ctx, 0);
+        repaints = ctx.has_requested_repaint();
+    });
+    assert!(
+        repaints,
+        "a transfer batch in flight must keep the frame loop repainting; \
+         otherwise the event loop sleeps between per-book events"
+    );
+}
+
+/// The other side of the heartbeat: with nothing in flight the frame loop must
+/// be allowed to sleep, so the conversion and transfer heartbeats do not leak
+/// into idle.
+#[test]
+fn an_idle_app_lets_the_frame_loop_sleep() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.pending = 0; // the startup commands are not in flight
+    assert!(!app.convert_active && !app.transfer_active);
+    let _ = ctx.run(RawInput::default(), |ctx| app.schedule_repaints(ctx, 0));
+    let mut repaints = true;
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        app.schedule_repaints(ctx, 0);
+        repaints = ctx.has_requested_repaint();
+    });
+    assert!(!repaints, "an idle app must not request repaints");
+}

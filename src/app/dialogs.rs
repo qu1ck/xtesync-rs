@@ -416,6 +416,52 @@ impl App {
         }
     }
 
+    /// Transfer progress popup: for a download or upload batch, the per-book line
+    /// the worker reported last above a progress bar for the whole batch. The
+    /// batch can only be left by cancelling it: every dismissal — the primary
+    /// button ("Cancel download"/"Cancel upload"), Cancel, ✕, Escape, the
+    /// backdrop — sends `Cmd::CancelTransfer`; the worker stops after the current
+    /// book, and the batch's terminal event (`Ev::Staged`, `Ev::Uploaded`, or the
+    /// failure event) is what closes the popup. The status bar mirrors each book's
+    /// line while it runs.
+    pub(crate) fn render_transfer_progress(&mut self, ctx: &Context) {
+        if !self.transfer_popup {
+            return;
+        }
+        let primary = format!("Cancel {}", self.transfer_kind.noun());
+        let out = modal(
+            ctx,
+            ModalSpec {
+                id: "transfer_progress_modal",
+                title: self.transfer_kind.title().to_string(),
+                size: DialogSize::Custom(460.0),
+                primary: &primary,
+                opened: self.transfer_opened,
+                frame: self.frame,
+            },
+            |ui, _| {
+                let step = ui
+                    .vertical(|ui| {
+                        ui.label(self.transfer_text.clone());
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::ProgressBar::new(self.transfer_fraction)
+                                .text(format!("{:.0}%", self.transfer_fraction * 100.0)),
+                        );
+                    })
+                    .response
+                    .rect
+                    .height();
+                (ModalAction::Stay, step)
+            },
+        );
+        if matches!(out.action, ModalAction::Save | ModalAction::Cancel) || out.close {
+            // Cancelling is the only way out: the worker stops after the current
+            // book, and the batch's terminal event is what closes the popup.
+            self.send(Cmd::CancelTransfer);
+        }
+    }
+
     /// Conversion summary modal: one block per book — what the pipeline changed,
     /// per the epubkit report counts, plus the size change. The report list is a
     /// scroll area clamped to the window's client height (minus the header/footer
@@ -444,7 +490,7 @@ impl App {
                     .show(ui, |ui| {
                         for (name, r) in &self.summary {
                             let stem = crate::app::worker::staged_stem(name);
-                            ui.label(format!("{name} -> {stem} optimized.epub"));
+                            ui.label(format!("{name} -> {stem}.opt.epub"));
                             if !r.success {
                                 ui.label(format!("failed: {}", r.error));
                             } else {

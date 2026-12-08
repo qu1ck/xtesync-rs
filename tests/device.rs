@@ -210,3 +210,61 @@ async fn download_of_a_directory_path_is_refused() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn upload_sanitizes_reserved_characters_in_the_name() {
+    let (tmp, client) = mock_device().await;
+    let local = write_local(&tmp, "Book? Name*.epub", b"PK sanitized bytes");
+    let msg = client.upload(&local, "/Books", true).await.expect("upload");
+    assert!(msg.contains("Book- Name-.epub"), "{msg}");
+    let files = client.list("/Books").await.expect("list");
+    let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    assert!(names.contains(&"Book- Name-.epub".to_string()), "{names:?}");
+    assert!(
+        tmp.path().join("Books/Book- Name-.epub").is_file(),
+        "file landed under the sanitized name"
+    );
+}
+
+#[tokio::test]
+async fn reupload_of_a_sanitized_book_replaces_its_device_copy() {
+    let (tmp, client) = mock_device().await;
+    let local = write_local(&tmp, "Book?.epub", b"PK v1");
+    client
+        .upload(&local, "/Books", true)
+        .await
+        .expect("upload 1");
+    std::fs::write(&local, b"PK v2").expect("rewrite");
+    let msg = client
+        .upload(&local, "/Books", true)
+        .await
+        .expect("upload 2");
+    assert!(msg.contains("Book-.epub"), "{msg}");
+    let files = client.list("/Books").await.expect("list");
+    let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(
+        names.iter().filter(|n| *n == "Book-.epub").count(),
+        1,
+        "the re-upload replaced its copy instead of duplicating: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("(2)")),
+        "no suffixed twin appeared: {names:?}"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("Books/Book-.epub")).unwrap(),
+        b"PK v2"
+    );
+}
+
+#[tokio::test]
+async fn mkdir_sanitizes_the_folder_name() {
+    let (_tmp, client) = mock_device().await;
+    let created = client.mkdir("/Books", "Sci?Fi").await.expect("mkdir");
+    assert_eq!(created, "Sci-Fi");
+    let files = client.list("/Books").await.expect("list");
+    assert!(
+        files.iter().any(|f| f.name == "Sci-Fi" && f.is_directory),
+        "sanitized folder created"
+    );
+}

@@ -620,6 +620,48 @@ fn cover_row_places_title_first_cover_right_and_middle_span() {
 }
 
 #[test]
+fn book_rows_resize_with_the_pane_width() {
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Free use".to_string(),
+        url: "http://opds.local/catalog".to_string(),
+        books: vec![book_html("Party", "Anon", "<p>One row.</p>")],
+        next: None,
+        prev: None,
+        total: None,
+        per_page: None,
+    });
+    let ctx = egui::Context::default();
+    // The row band is the widest rect painted inside the book pane: the pane's own
+    // background is taller than any row, and the bars and the side panels stay
+    // outside the x <= 585 book pane band.
+    let band = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .filter(|r| {
+                r.min.x >= 0.0 && r.max.x <= 585.0 && r.width() > 300.0 && r.height() < 500.0
+            })
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("the book row band")
+    };
+    let before = band(&render(&ctx, &mut app, 2));
+    // Drag the staging separator 100px left: staging grows 265 -> 367 and the book
+    // pane shrinks 585 -> 483.
+    drag_separator(&ctx, &mut app, 583.0, -100.0);
+    let after = band(&render(&ctx, &mut app, 1));
+    assert!(
+        (before.width() - after.width() - 102.0).abs() < 3.0,
+        "the row band did not follow the pane: before {} after {}",
+        before.width(),
+        after.width()
+    );
+}
+
+#[test]
 fn rows_are_only_as_tall_as_their_content() {
     use egui::epaint::Shape;
 
@@ -1107,6 +1149,19 @@ fn staging_rows_mark_only_non_books() {
         text_color(&out, " — unsupported"),
         Some(armas::theme::Theme::dark().muted_foreground()),
         "the warning paints in the secondary colour"
+    );
+    // The unsupported row's name renders in the muted colour; the supported one
+    // keeps the foreground colour.
+    let theme = armas::theme::Theme::dark();
+    assert_eq!(
+        text_color(&out, "Notes.txt (12 KiB)"),
+        Some(theme.muted_foreground()),
+        "the unsupported row's name paints in the muted colour"
+    );
+    assert_eq!(
+        text_color(&out, "Story.fb2 (48 KiB)"),
+        Some(theme.foreground()),
+        "the supported row's name keeps the foreground colour"
     );
 }
 

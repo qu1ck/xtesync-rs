@@ -877,7 +877,7 @@ fn converted_event_opens_the_summary_modal() {
     let text = rendered_text_frames(&mut app, 2);
     for needle in [
         "Conversion summary",
-        "A.epub -> A optimized.epub",
+        "A.epub -> A.opt.epub",
         "Converted 4/5 images (2 PNG->JPEG, 3 4-level grayscale)",
         "Removed 2 embedded fonts",
         "Stripped 3 unused CSS rules",
@@ -1017,6 +1017,120 @@ fn convert_button_opens_the_progress_popup() {
         msg: "conversion cancelled, 1 books done".to_string(),
     });
     assert!(!app.convert_active, "Converted closes the popup");
+}
+
+#[test]
+fn transfer_buttons_open_the_progress_popup() {
+    let ctx = egui::Context::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    app.selected_books = vec![0, 1];
+    app.selected_staged = vec![0];
+    let out = render(&ctx, &mut app, 2);
+    // Both staging chevrons paint as `>>`: the leftmost downloads the feed's
+    // ticked books, the rightmost uploads the staged ones. Their galley
+    // centers, sorted left to right.
+    let chevron_centers = |out: &egui::FullOutput| -> Vec<egui::Pos2> {
+        let mut cs: Vec<(f32, egui::Pos2)> = text_rects_out(out)
+            .into_iter()
+            .filter(|(_, t, _)| t == ">>")
+            .map(|(r, _, _)| (r.min.x, r.center()))
+            .collect();
+        cs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cs.into_iter().map(|(_, c)| c).collect()
+    };
+    let centers = chevron_centers(&out);
+    assert_eq!(centers.len(), 2, "both staging chevrons paint");
+
+    click(&ctx, &mut app, centers[0]);
+    assert_eq!(recv_cmd(&mut rx), Cmd::DownloadSelected(vec![0, 1]));
+    assert!(app.transfer_popup, "the popup opens on the download click");
+    assert!(app.transfer_active);
+    assert_eq!(app.transfer_kind, TransferKind::Download);
+
+    // The worker reports a book; the popup shows its line above the bar.
+    app.apply_event(Ev::TransferProgress {
+        text: "Downloading book 2/2 [Neuromancer.epub]".to_string(),
+        fraction: 0.5,
+    });
+    let out = render(&ctx, &mut app, 1);
+    let text = painted_text(&out);
+    assert!(
+        text.lines().any(|l| l == "Downloading"),
+        "popup title missing:\n{text}"
+    );
+    assert!(
+        text.contains("Downloading book 2/2 [Neuromancer.epub]"),
+        "popup shows the book line:\n{text}"
+    );
+    assert!(
+        text.contains("50%"),
+        "progress bar percent missing:\n{text}"
+    );
+
+    // The status bar mirrors each book's line while the batch runs.
+    assert_eq!(
+        app.status_line, "Downloading book 2/2 [Neuromancer.epub]",
+        "the status bar mirrors the per-book line"
+    );
+
+    // The batch can only be left by cancelling it: the cancel button sends
+    // `Cmd::CancelTransfer`, and the popup stays until the batch answers.
+    assert!(
+        text.contains("Cancel download"),
+        "cancel button missing:\n{text}"
+    );
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "Cancel download").expect("cancel button painted"),
+    );
+    assert_eq!(recv_cmd(&mut rx), Cmd::CancelTransfer);
+    assert!(
+        app.transfer_popup,
+        "the popup stays until the batch answers"
+    );
+    assert!(app.transfer_active);
+
+    // The batch's terminal event carries the cancelled summary and closes it.
+    app.apply_event(Ev::Staged {
+        files: vec![StagedFile {
+            name: "Dune.epub".to_string(),
+            size: 100_000,
+        }],
+        msg: "download cancelled, 1 books done".to_string(),
+    });
+    assert!(
+        !app.transfer_active,
+        "the batch end closes the transfer state"
+    );
+    assert!(!app.transfer_popup);
+
+    // The upload chevron opens the same popup with the upload title.
+    let out = render(&ctx, &mut app, 2);
+    let centers = chevron_centers(&out);
+    click(&ctx, &mut app, centers[1]);
+    assert_eq!(
+        recv_cmd(&mut rx),
+        Cmd::UploadStaged(vec![0], "/Books".to_string())
+    );
+    assert_eq!(app.transfer_kind, TransferKind::Upload);
+    let out = render(&ctx, &mut app, 1);
+    let text = painted_text(&out);
+    assert!(
+        text.lines().any(|l| l == "Uploading"),
+        "upload popup title missing:\n{text}"
+    );
+    assert!(
+        text.contains("starting upload"),
+        "placeholder until the first per-book event:\n{text}"
+    );
+    assert!(
+        text.contains("Cancel upload"),
+        "upload cancel button missing:\n{text}"
+    );
 }
 
 #[test]

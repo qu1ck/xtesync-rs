@@ -1,7 +1,7 @@
 //! The command worker: one command at a time against the OPDS server, the Crosspoint
 //! device, and the staging dir, answering each with the event the UI applies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use crate::app::messages::{Cmd, Ev, StagedFile};
 use crate::app::paths::parent_of;
 use crate::config::Config;
-use crate::device::{DeviceClient, FileEntry};
+use crate::device::{DeviceClient, FileEntry, sanitize_device_name, unique_device_name};
 use crate::discovery::resolve_device;
 use crate::http::LastRequest;
 use crate::opds::{Entry, OpdsClient};
@@ -46,6 +46,35 @@ struct RunCtx<'a> {
     rx: &'a mut mpsc::UnboundedReceiver<Cmd>,
     tx: &'a mpsc::Sender<Ev>,
     cmd_tx: &'a mpsc::UnboundedSender<Cmd>,
+}
+
+/// Awaits one book's transfer while the command channel is drained:
+/// `Cmd::CancelTransfer` sets `cancelled` — the book in flight finishes (a
+/// dropped download or upload future would abandon its transfer mid-byte, and
+/// the upload is one multipart POST the device could leave half-written) and
+/// the batch stops before the next book; any other command goes back into the
+/// channel for the command loop. A closed channel ends the wait with the
+/// transfer's own result.
+async fn drain_for_cancel<T>(
+    ctx: &mut RunCtx<'_>,
+    cancelled: &mut bool,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            r = &mut work => return r,
+            c = ctx.rx.recv() => {
+                match c {
+                    Some(Cmd::CancelTransfer) => *cancelled = true,
+                    Some(other) => {
+                        let _ = ctx.cmd_tx.send(other);
+                    }
+                    None => return work.await,
+                }
+            }
+        }
+    }
 }
 
 /// Runs the command worker: OPDS + device clients against the configured servers.
@@ -202,7 +231,7 @@ fn freshest(
 }
 
 /// The staged name without its format extension: `A.fb2` → `A`, `A.epub` → `A`.
-/// Output names (`{stem} optimized.epub`) and the summary modal both need it.
+/// Output names (`{stem}.opt.epub`) and the summary modal both need it.
 pub(crate) fn staged_stem(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     for ext in [".epub", ".fb2"] {
@@ -273,6 +302,16 @@ fn batch_msg(
     }
 }
 
+/// The summary of a cancelled batch: how many books were done, plus whatever
+/// failed along the way. Mirrors the conversion cancel line.
+fn cancelled_msg(word: &str, done: &[String], fails: &[String]) -> String {
+    let mut msg = format!("{word} cancelled, {} books done", done.len());
+    if !fails.is_empty() {
+        msg.push_str(&format!("; {} failed: {}", fails.len(), fails.join("; ")));
+    }
+    msg
+}
+
 /// Convert one queued book: `optimize` runs on a blocking thread, so neither the
 /// command loop nor the GUI thread does the pipeline work, and the driver's
 /// progress hook sends `Ev::ConversionProgress` from inside the book. When more
@@ -304,7 +343,7 @@ async fn convert_book(cfg: &Config, state: &mut WorkerState, ctx: &mut RunCtx<'_
     let dir = cfg.staging_dir();
     let opt = cfg.optimize.clone();
     let input = dir.join(&name);
-    let out_path = dir.join(format!("{stem} optimized.epub"));
+    let out_path = dir.join(format!("{stem}.opt.epub"));
     let staged_input = input.clone();
     let ev_tx = ctx.tx.clone();
     let book = (idx + 1, total);
@@ -468,14 +507,41 @@ async fn run(
             if idxs.is_empty() {
                 return (Ev::Warn("no books selected".to_string()), None);
             }
+            let total = idxs.len();
+            let mut cancelled = false;
             let mut done: Vec<String> = Vec::new();
             let mut fails: Vec<String> = Vec::new();
-            for i in idxs {
+            for (n, i) in idxs.into_iter().enumerate() {
+                // A cancel drained during the previous book's download stops the
+                // batch here, before this book starts.
+                if cancelled {
+                    break;
+                }
                 let Some(entry) = state.books.get(i).cloned() else {
                     fails.push(format!("no book at index {i}"));
                     continue;
                 };
-                match opds.download(&entry, &cfg.staging_dir()).await {
+                // Per-book progress before each book starts: the fraction counts
+                // the books done before this one. Book-level only, never bytes —
+                // the popup's bar is the batch's book count.
+                let _ = ctx
+                    .tx
+                    .send(Ev::TransferProgress {
+                        text: format!(
+                            "Downloading book {}/{total} [{}]",
+                            n + 1,
+                            entry.download_name().unwrap_or(entry.title.clone())
+                        ),
+                        fraction: n as f32 / total as f32,
+                    })
+                    .await;
+                let result = drain_for_cancel(
+                    ctx,
+                    &mut cancelled,
+                    opds.download(&entry, &cfg.staging_dir()),
+                )
+                .await;
+                match result {
                     Ok(path) => done.push(format!("{}", path.display())),
                     Err(e) => fails.push(format!("{}: {e}", entry.title)),
                 }
@@ -484,10 +550,18 @@ async fn run(
                 Ok(f) => f,
                 Err(e) => return (Ev::Error(format!("scanning staging dir failed: {e}")), None),
             };
-            let msg = batch_msg(&done, &fails, "downloaded", |n| {
-                format!("downloaded {n} books to staging: {}", done.join(", "))
-            });
-            if done.is_empty() {
+            // A cancel that stopped the batch before its last book answers with
+            // the cancelled summary; a cancel that landed during the last book
+            // leaves the batch complete, and the success summary stands.
+            let cancelled_batch = cancelled && done.len() + fails.len() < total;
+            let msg = if cancelled_batch {
+                cancelled_msg("download", &done, &fails)
+            } else {
+                batch_msg(&done, &fails, "downloaded", |n| {
+                    format!("downloaded {n} books to staging: {}", done.join(", "))
+                })
+            };
+            if done.is_empty() && !cancelled_batch {
                 return (Ev::Error(msg), None);
             }
             Ev::Staged { files, msg }
@@ -497,9 +571,18 @@ async fn run(
                 Ok(f) => f,
                 Err(e) => return (Ev::Error(format!("scanning staging dir failed: {e}")), None),
             };
+            let supported = files
+                .iter()
+                .filter(|f| crate::epub::is_supported(&f.name))
+                .count();
+            // An already-optimized book (`A.opt.epub`, the converter's own
+            // output) is skipped: a second pass only wastes time and stacks
+            // another `.opt` on the name.
             state.convert_queue = files
                 .into_iter()
-                .filter(|f| crate::epub::is_supported(&f.name))
+                .filter(|f| {
+                    crate::epub::is_supported(&f.name) && !crate::epub::is_optimized(&f.name)
+                })
                 .map(|f| f.name)
                 .collect();
             state.convert_pos = 0;
@@ -507,10 +590,15 @@ async fn run(
             state.convert_cancelled = false;
             state.convert_cancel.store(false, Ordering::Relaxed);
             if state.convert_queue.is_empty() {
+                let msg = if supported > 0 {
+                    "every staged book is already optimized".to_string()
+                } else {
+                    "no .epub/.fb2 files staged".to_string()
+                };
                 return (
                     Ev::Converted {
                         reports: Vec::new(),
-                        msg: "no .epub/.fb2 files staged".to_string(),
+                        msg,
                     },
                     None,
                 );
@@ -538,6 +626,11 @@ async fn run(
             state.convert_cancelled = true;
             state.convert_cancel.store(true, Ordering::Relaxed);
             Ev::Info("conversion cancel requested".to_string())
+        }
+        Cmd::CancelTransfer => {
+            // A running batch drains this command itself; arriving here means
+            // the batch already answered, so there is nothing to stop.
+            Ev::Info("no transfer to cancel".to_string())
         }
         Cmd::ClearStaging => {
             let dir = cfg.staging_dir();
@@ -579,27 +672,66 @@ async fn run(
             if idxs.is_empty() {
                 return (Ev::Warn("no staged books selected".to_string()), None);
             }
+            let total = idxs.len();
+            let mut cancelled = false;
             let mut done: Vec<String> = Vec::new();
             let mut fails: Vec<String> = Vec::new();
-            for i in idxs {
+            // Uploads replace same-named files, so two files of one batch that
+            // sanitize to the same device name (`Twin?.epub`, `Twin*.epub`) must
+            // not clobber each other: the later one gets a " (2)" suffix. The
+            // mapping is deterministic, so re-uploading a book later still
+            // replaces its copy on the device.
+            let mut used: HashSet<String> = HashSet::new();
+            for (n, i) in idxs.into_iter().enumerate() {
+                // A cancel drained during the previous book's upload stops the
+                // batch here, before this book starts.
+                if cancelled {
+                    break;
+                }
                 let Some(f) = state.staged.get(i).cloned() else {
                     fails.push(format!("no staged file at index {i}"));
                     continue;
                 };
+                // Per-book progress before each upload starts: the fraction counts
+                // the books done before this one. Book-level only, never bytes —
+                // the popup's bar is the batch's book count.
+                let _ = ctx
+                    .tx
+                    .send(Ev::TransferProgress {
+                        text: format!("Uploading book {}/{total} [{}]", n + 1, f.name),
+                        fraction: n as f32 / total as f32,
+                    })
+                    .await;
                 let local = cfg.staging_dir().join(&f.name);
                 if !local.is_file() {
                     fails.push(format!("{} is not staged", f.name));
                     continue;
                 }
-                match client.upload(&local, &dest, true).await {
+                let device_name = unique_device_name(&sanitize_device_name(&f.name), &used);
+                used.insert(device_name.clone());
+                let result = drain_for_cancel(
+                    ctx,
+                    &mut cancelled,
+                    client.upload_named(&local, &device_name, &dest, true),
+                )
+                .await;
+                match result {
                     Ok(msg) => done.push(format!("{} ({msg})", f.name)),
                     Err(e) => fails.push(format!("upload of {} failed: {e}", f.name)),
                 }
             }
-            let msg = batch_msg(&done, &fails, "uploaded", |n| {
-                format!("uploaded {n} books to {dest}: {}", done.join(", "))
-            });
-            if done.is_empty() {
+            // A cancel that stopped the batch before its last book answers with
+            // the cancelled summary; a cancel that landed during the last book
+            // leaves the batch complete, and the success summary stands.
+            let cancelled_batch = cancelled && done.len() + fails.len() < total;
+            let msg = if cancelled_batch {
+                cancelled_msg("upload", &done, &fails)
+            } else {
+                batch_msg(&done, &fails, "uploaded", |n| {
+                    format!("uploaded {n} books to {dest}: {}", done.join(", "))
+                })
+            };
+            if done.is_empty() && !cancelled_batch {
                 return (Ev::Error(msg), None);
             }
             // Refetch the destination so an expanded folder repaints with the uploads.
@@ -670,13 +802,13 @@ async fn run(
         Cmd::DeviceMkdir(parent, name) => {
             let client = device_client!();
             match client.mkdir(&parent, &name).await {
-                Ok(()) => {
+                Ok(created) => {
                     // Refetch the parent so the new folder shows in the tree.
                     refetch_listing(
                         client,
                         &mut state.listings,
                         &parent,
-                        format!("created {name}"),
+                        format!("created {created}"),
                     )
                     .await
                 }

@@ -121,9 +121,8 @@ impl App {
 
         // Paging. Total pages come from the feed's advertised total/itemsPerPage; each
         // page's link is generated from the first `next` link the server returned, so
-        // jumping straight to page 782 needs no hopping. The widest row armas'
-        // `Pagination` paints is `[1] … [c-1] [c] [c+1] … [total]`: seven number slots
-        // of 36px, plus the Previous and Next labels.
+        // jumping straight to page 782 needs no hopping — the go-to field beside the
+        // numbers does exactly that.
         let total_pages = self
             .total
             .zip(self.per_page)
@@ -133,18 +132,48 @@ impl App {
             // No `.id()`: with an id set, `Pagination::show` keeps the page in the
             // context and ignores `initial_page`, which would desync the page from the
             // feed URL the trail shows.
-            let resp = Pagination::new(self.page, total_pages).show(ui);
-            if resp.changed {
-                self.page = resp.page;
-                if let Some((tpl, from)) = self.first_next.clone()
-                    && let Some(url) = page_link(&tpl, from, self.page)
-                {
-                    self.send(Cmd::OpenFeed {
-                        url,
-                        title: self.feed_title.clone(),
-                    });
+            //
+            // The sibling window widens with the pane, up to four pages per side.
+            // armas' geometry (armas-basic's pagination.rs): 36 px slots with 4 px
+            // gaps, and Previous/Next buttons sized from an 8 px-per-char text
+            // approximation (104 px and 72 px), so a row with `s` siblings per side
+            // paints 2s+5 slots and measures 380 + 80·s px. The go-to field takes
+            // what is left of its preferred width after the numbers.
+            const GOTO_WIDTH: f32 = 110.0;
+            const GOTO_MIN_WIDTH: f32 = 72.0;
+            let spacing = ui.spacing().item_spacing.x;
+            let avail = ui.available_width();
+            let siblings = (1..=4)
+                .rev()
+                .find(|&s| 380.0 + 80.0 * s as f32 + GOTO_WIDTH + spacing <= avail)
+                .unwrap_or(1);
+            let pages_width = 380.0 + 80.0 * siblings as f32;
+            let goto_width = (avail - pages_width - spacing).clamp(GOTO_MIN_WIDTH, GOTO_WIDTH);
+
+            ui.horizontal(|ui| {
+                let resp = Pagination::new(self.page, total_pages)
+                    .sibling_count(siblings)
+                    .show(ui);
+                if resp.changed {
+                    self.open_page(resp.page);
                 }
-            }
+                let field = ui::TextField::new("Go to page")
+                    .width(goto_width)
+                    .show(ui, &mut self.goto_page);
+                // Enter in the field jumps to the typed page: the single-line
+                // `TextEdit` surrenders focus on Enter, and egui does not consume
+                // the key, so the press shows up on the response (as in search).
+                if field.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && let Ok(page) = self.goto_page.trim().parse::<usize>()
+                    && (1..=total_pages).contains(&page)
+                {
+                    self.goto_page.clear();
+                    if page != self.page {
+                        self.open_page(page);
+                    }
+                }
+            });
         }
 
         // Selection bar: ticks accumulate, so the count is the upload batch.
@@ -161,19 +190,19 @@ impl App {
                 let selected = self.selected_books.contains(&i);
                 let hovered = self.hovered_book == Some(i);
                 let row_id = ui.id().with(("book_row", i));
-                // The row is the selection toggle. Its clickable strip is the row's rect
-                // from the last frame, reserved and registered before the row is laid out,
-                // so a press on the Open button inside the row reaches the button while
-                // any other press in the row ticks the row.
-                let prev = ui
+                // The row is the selection toggle. Its clickable strip is reserved and
+                // registered before the row is laid out, so a press on the Open button
+                // inside the row reaches the button while any other press in the row
+                // ticks the row. The strip spans the pane's full current width, so the
+                // rows re-flow when the pane is resized; its height is the last frame's
+                // band height, which is what the row was painted at behind the text.
+                let prev_height = ui
                     .ctx()
                     .data(|d| d.get_temp::<egui::Rect>(row_id))
-                    .unwrap_or(egui::Rect::from_min_size(
-                        ui.cursor().min,
-                        egui::vec2(ui.available_width(), 0.0),
-                    ));
+                    .map_or(0.0, |r| r.height());
                 let (strip, row_resp) = {
-                    let (_, rect) = ui.allocate_space(prev.size());
+                    let (_, rect) =
+                        ui.allocate_space(egui::vec2(ui.available_width(), prev_height));
                     (rect, ui.interact(rect, row_id, egui::Sense::click()))
                 };
                 // The selection look is painted inside the band with `StrokeKind::Inside`,
@@ -330,5 +359,19 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Move to `page` of the current feed and open its link. Page links are generated
+    /// from the first `next` link, so any page is one hop away.
+    fn open_page(&mut self, page: usize) {
+        self.page = page;
+        if let Some((tpl, from)) = self.first_next.clone()
+            && let Some(url) = page_link(&tpl, from, page)
+        {
+            self.send(Cmd::OpenFeed {
+                url,
+                title: self.feed_title.clone(),
+            });
+        }
     }
 }

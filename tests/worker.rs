@@ -13,13 +13,19 @@ use xtesync::config::{Config, ServerConfig};
 use xtesync::device::DeviceStatus;
 use xtesync::mock::{MockOpdsConfig, start_mock_device, start_mock_opds};
 
-/// A feed of books answers with cover fetches (`Ev::Cover` / `Ev::NoCover`) and every
-/// command carries the HTTP request it made (`Ev::Http`) before its own event; the
-/// command-driven assertions below do not care about them, so skip them.
+/// A feed of books answers with cover fetches (`Ev::Cover` / `Ev::NoCover`), every
+/// command carries the HTTP request it made (`Ev::Http`) before its own event, and a
+/// download/upload batch streams per-book `Ev::TransferProgress` before its terminal
+/// event; the command-driven assertions below do not care about them, so skip them.
 async fn recv_non_cover(rx: &mut mpsc::Receiver<Ev>) -> Ev {
     loop {
         match rx.recv().await {
-            Some(Ev::Cover { .. } | Ev::NoCover { .. } | Ev::Http { .. }) => continue,
+            Some(
+                Ev::Cover { .. }
+                | Ev::NoCover { .. }
+                | Ev::Http { .. }
+                | Ev::TransferProgress { .. },
+            ) => continue,
             Some(ev) => return ev,
             None => panic!("event channel closed"),
         }
@@ -257,6 +263,189 @@ async fn uploaded_book_lands_in_the_device_upload_folder() {
     );
 }
 
+/// A download and an upload batch each stream one `Ev::TransferProgress` per book
+/// before the book starts — the text counts the batch ("Downloading book 2/2
+/// [Neuromancer.epub]"), the fraction counts the books done before it — then the
+/// batch's terminal event. The progress is per book, never per byte.
+#[tokio::test]
+async fn download_and_upload_batches_stream_per_book_progress() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let base = cfg.servers[0].base_url.clone();
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    // Two staged books for the upload half; the sorted scan keeps them ahead of
+    // the two books the download adds.
+    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    std::fs::write(staging.join("B.epub"), b"PKb").expect("B.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(32);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    // The feed populates the worker's book list the download indexes resolve.
+    tx_cmd
+        .send(Cmd::OpenFeed {
+            url: format!("{base}/catalog?page=1&size=50"),
+            title: "All books".to_string(),
+        })
+        .expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Feed { books, .. } => assert_eq!(books.len(), 4, "mock catalog has four books"),
+        other => panic!("expected Feed, got {other:?}"),
+    }
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceStatus(_) => {}
+        other => panic!("expected DeviceStatus, got {other:?}"),
+    }
+
+    tx_cmd
+        .send(Cmd::DownloadSelected(vec![0, 1]))
+        .expect("send");
+    let mut progress: Vec<(String, f32)> = Vec::new();
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::TransferProgress { text, fraction } => progress.push((text, fraction)),
+            Ev::Staged { msg, .. } => {
+                assert!(msg.contains("downloaded 2 books"), "{msg}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        progress,
+        vec![
+            ("Downloading book 1/2 [Dune.epub]".to_string(), 0.0),
+            ("Downloading book 2/2 [Neuromancer.epub]".to_string(), 0.5),
+        ],
+        "one event per book, the fraction counting the books done before it"
+    );
+
+    tx_cmd
+        .send(Cmd::UploadStaged(vec![0, 1], "/Books".to_string()))
+        .expect("send");
+    let mut progress: Vec<(String, f32)> = Vec::new();
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::TransferProgress { text, fraction } => progress.push((text, fraction)),
+            Ev::Uploaded { msg, .. } => {
+                assert!(msg.contains("uploaded 2 books"), "{msg}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        progress,
+        vec![
+            ("Uploading book 1/2 [A.epub]".to_string(), 0.0),
+            ("Uploading book 2/2 [B.epub]".to_string(), 0.5),
+        ],
+    );
+}
+
+/// `Cmd::CancelTransfer` is drained while the running book's transfer is in
+/// flight: that book finishes (the transfer future is never dropped mid-byte),
+/// the batch stops before the next book, and the terminal event carries the
+/// cancelled summary. A cancel that reaches the idle loop reports there is
+/// nothing to cancel.
+#[tokio::test]
+async fn cancel_stops_the_transfer_batch_after_the_current_book() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let base = cfg.servers[0].base_url.clone();
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    // Two staged books for the upload half.
+    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    std::fs::write(staging.join("B.epub"), b"PKb").expect("B.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(32);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    // The feed populates the worker's book list the download indexes resolve.
+    tx_cmd
+        .send(Cmd::OpenFeed {
+            url: format!("{base}/catalog?page=1&size=50"),
+            title: "All books".to_string(),
+        })
+        .expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Feed { books, .. } => assert_eq!(books.len(), 4, "mock catalog has four books"),
+        other => panic!("expected Feed, got {other:?}"),
+    }
+
+    // A cancel with no batch running is reported, not an error.
+    tx_cmd.send(Cmd::CancelTransfer).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Info(msg) => assert!(msg.contains("no transfer to cancel"), "{msg}"),
+        other => panic!("expected Info, got {other:?}"),
+    }
+
+    // Download three books and cancel right away: the cancel is drained during
+    // the first book's download, that book finishes, and the batch stops before
+    // the second starts.
+    tx_cmd
+        .send(Cmd::DownloadSelected(vec![0, 1, 2]))
+        .expect("send");
+    tx_cmd.send(Cmd::CancelTransfer).expect("send");
+    let mut progress = 0;
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::TransferProgress { .. } => progress += 1,
+            Ev::Staged { msg, files } => {
+                assert!(msg.contains("download cancelled, 1 books done"), "{msg}");
+                assert_eq!(files.len(), 3, "A, B, and the one downloaded book");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(progress, 1, "only the first book's progress event was sent");
+    assert!(
+        staging.join("Dune.epub").is_file(),
+        "the in-flight book finished"
+    );
+    assert!(
+        !staging.join("Neuromancer.epub").exists(),
+        "the batch stopped before the next book"
+    );
+
+    // The upload half: the same mechanism against the device client. The staged
+    // list is rescanned by the download's terminal event, so A and B are still
+    // indexes 0 and 1.
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceStatus(_) => {}
+        other => panic!("expected DeviceStatus, got {other:?}"),
+    }
+    tx_cmd
+        .send(Cmd::UploadStaged(vec![0, 1], "/Books".to_string()))
+        .expect("send");
+    tx_cmd.send(Cmd::CancelTransfer).expect("send");
+    let mut progress = 0;
+    loop {
+        match rx_ev.recv().await.expect("events") {
+            Ev::TransferProgress { .. } => progress += 1,
+            Ev::Uploaded { msg, files, .. } => {
+                assert!(msg.contains("upload cancelled, 1 books done"), "{msg}");
+                assert!(
+                    files.iter().any(|f| f.name == "A.epub"),
+                    "the in-flight upload finished: {files:?}"
+                );
+                assert!(
+                    !files.iter().any(|f| f.name == "B.epub"),
+                    "the batch stopped before the next book: {files:?}"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(progress, 1);
+}
+
 #[tokio::test]
 async fn clear_staging_deletes_every_staged_file() {
     let (cfg, targets, _tmp) = fixtures().await;
@@ -372,12 +561,80 @@ async fn convert_optimizes_every_staged_book() {
         "the optimized file replaces the original"
     );
     assert!(
-        staging.join("A optimized.epub").is_file(),
+        staging.join("A.opt.epub").is_file(),
         "the optimized book is staged"
     );
     // B.epub is a fixture sample with no title meta: format_filename falls back to
     // "book", and the pipeline runs on it too.
-    assert!(staging.join("B optimized.epub").is_file());
+    assert!(staging.join("B.opt.epub").is_file());
+}
+
+#[tokio::test]
+async fn convert_skips_books_that_are_already_optimized() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), xtesync::mock::fixtures::rich_epub()).expect("A.epub");
+    // A previous conversion's output, already sitting in staging.
+    std::fs::write(
+        staging.join("B.opt.epub"),
+        xtesync::mock::fixtures::sample_epub(),
+    )
+    .expect("B.opt.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    match recv_conversion(&mut rx_ev).await {
+        Ev::Converted { reports, .. } => {
+            assert_eq!(
+                reports.len(),
+                1,
+                "only the unoptimized book is queued: {reports:?}"
+            );
+            assert_eq!(reports[0].0, "A.epub");
+            let r = &reports[0].1;
+            assert!(r.success, "report error: {}", r.error);
+        }
+        other => panic!("expected Converted, got {other:?}"),
+    }
+    assert!(staging.join("A.opt.epub").is_file(), "A was converted");
+    assert!(
+        staging.join("B.opt.epub").is_file(),
+        "the optimized book stays untouched"
+    );
+    assert!(
+        !staging.join("B.opt.opt.epub").exists(),
+        "the optimized book is not converted again"
+    );
+}
+
+#[tokio::test]
+async fn convert_reports_when_every_book_is_already_optimized() {
+    let (cfg, targets, _tmp) = fixtures().await;
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(
+        staging.join("C.opt.epub"),
+        xtesync::mock::fixtures::sample_epub(),
+    )
+    .expect("C.opt.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::ConvertStaged).expect("send");
+    match recv_conversion(&mut rx_ev).await {
+        Ev::Converted { reports, msg } => {
+            assert!(reports.is_empty(), "{reports:?}");
+            assert_eq!(msg, "every staged book is already optimized");
+        }
+        other => panic!("expected Converted, got {other:?}"),
+    }
+    assert!(staging.join("C.opt.epub").is_file(), "nothing was touched");
 }
 
 #[tokio::test]
@@ -414,7 +671,7 @@ async fn convert_converts_a_staged_fb2() {
         "the fb2 original is replaced, like an epub"
     );
     assert!(
-        staging.join("Story optimized.epub").is_file(),
+        staging.join("Story.opt.epub").is_file(),
         "the epub is staged"
     );
     assert!(
@@ -458,7 +715,7 @@ async fn convert_reports_drm_books_without_touching_them() {
         other => panic!("expected Converted, got {other:?}"),
     }
     assert!(staging.join("Locked.epub").is_file(), "the DRM book stays");
-    assert!(!staging.join("Locked optimized.epub").exists());
+    assert!(!staging.join("Locked.opt.epub").exists());
 }
 
 #[tokio::test]
@@ -550,12 +807,9 @@ async fn cancel_stops_the_conversion_after_the_current_book() {
             other => panic!("expected Converted, got {other:?}"),
         }
     }
+    assert!(staging.join("A.opt.epub").is_file(), "book A was converted");
     assert!(
-        staging.join("A optimized.epub").is_file(),
-        "book A was converted"
-    );
-    assert!(
-        !staging.join("B optimized.epub").exists(),
+        !staging.join("B.opt.epub").exists(),
         "book B never got converted"
     );
 }
@@ -931,4 +1185,45 @@ async fn saving_with_the_second_row_selected_queries_the_second_server() {
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn twin_names_in_one_upload_batch_get_their_own_files() {
+    let (cfg, targets, tmp) = fixtures().await;
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let mut app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+
+    // Two staged books whose names differ only in device-reserved characters
+    // sanitize to the same name; uploads replace same-named files, so the
+    // batch must give the second one its own file.
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging");
+    std::fs::write(staging.join("Twin?.epub"), b"PK first").expect("twin 1");
+    std::fs::write(staging.join("Twin*.epub"), b"PK second").expect("twin 2");
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    app.send(Cmd::RefreshDevice);
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceStatus(_) => {}
+        other => panic!("expected DeviceStatus, got {other:?}"),
+    }
+
+    app.send(Cmd::RescanStaging);
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Staged { files, .. } => assert_eq!(files.len(), 2, "both twins are staged"),
+        other => panic!("expected Staged, got {other:?}"),
+    }
+    app.send(Cmd::UploadStaged(vec![0, 1], "/Books".to_string()));
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Uploaded { msg, .. } => assert!(msg.contains("uploaded 2 books"), "{msg}"),
+        other => panic!("expected Uploaded, got {other:?}"),
+    }
+    // Scan order decides which twin keeps the plain name, so check the pair.
+    let mut landed = vec![
+        std::fs::read(tmp.path().join("Books/Twin-.epub")).expect("Twin-.epub"),
+        std::fs::read(tmp.path().join("Books/Twin- (2).epub")).expect("Twin- (2).epub"),
+    ];
+    landed.sort();
+    assert_eq!(landed, vec![b"PK first".to_vec(), b"PK second".to_vec()]);
 }

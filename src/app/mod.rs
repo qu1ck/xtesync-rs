@@ -44,15 +44,46 @@ pub enum SettingsTab {
     Conversion,
 }
 
+/// Which transfer a download/upload batch is; the progress popup's title follows
+/// it. UI state like [`SettingsTab`], not config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransferKind {
+    #[default]
+    Download,
+    Upload,
+}
+
+impl TransferKind {
+    /// The progress popup's title.
+    pub fn title(self) -> &'static str {
+        match self {
+            TransferKind::Download => "Downloading",
+            TransferKind::Upload => "Uploading",
+        }
+    }
+
+    /// The action noun for the popup's cancel button ("Cancel download").
+    pub fn noun(self) -> &'static str {
+        match self {
+            TransferKind::Download => "download",
+            TransferKind::Upload => "upload",
+        }
+    }
+}
+
 /// The side panels' ids, default widths, and the drag limits of their separators.
 /// The widths live in the config file (`gui.staging_width`, `gui.device_width`)
-/// and are written when the app exits.
+/// and are written when the app exits. The book list (the central pane) keeps
+/// `MIN_BOOKS_WIDTH`: each side panel's drag limit is capped per frame so the two
+/// of them never squeeze it below that. The staging panel has no limit of its
+/// own beyond that; egui stops it at the width left over beside the device pane.
 pub const DEFAULT_DEVICE_WIDTH: f32 = 300.0;
 pub const DEFAULT_STAGING_WIDTH: f32 = 265.0;
 pub const MIN_DEVICE_WIDTH: f32 = 200.0;
 pub const MAX_DEVICE_WIDTH: f32 = 700.0;
-pub const MIN_STAGING_WIDTH: f32 = 265.0;
-pub const MAX_STAGING_WIDTH: f32 = 600.0;
+pub const MIN_STAGING_WIDTH: f32 = 250.0;
+/// The book list's floor, enforced through the side panels' per-frame drag caps.
+pub const MIN_BOOKS_WIDTH: f32 = 250.0;
 pub struct App {
     /// Commands to the worker, on an unbounded channel. A feed burst is one
     /// `FetchCover` per advertised cover — a 50-book page sends 51 commands in one
@@ -122,6 +153,8 @@ pub struct App {
     pub total: Option<usize>,
     pub per_page: Option<usize>,
     pub query: String,
+    /// Scratch text of the books pane's go-to-page field; cleared on every feed load.
+    pub goto_page: String,
     pub device_status: Option<DeviceStatus>,
     /// Upload destination: the folder last clicked in the tree, seeded from
     /// `device.upload_dir`.
@@ -168,6 +201,20 @@ pub struct App {
     pub convert_text: String,
     pub convert_fraction: f32,
     pub convert_opened: usize,
+    /// The transfer (download/upload) batch progress: `transfer_active` says a
+    /// batch is running — it keeps the frame loop repainting after `pending`
+    /// drains, and the batch's terminal event clears it; `transfer_popup` is the
+    /// popup's visibility, and every dismissal (the cancel button, Cancel, ✕,
+    /// Escape, the backdrop) cancels the batch — the popup closes when the
+    /// batch's terminal event arrives; `transfer_kind` picks the popup's title;
+    /// the last progress text and fraction the worker reported, and the frame
+    /// the popup opened on.
+    pub transfer_active: bool,
+    pub transfer_popup: bool,
+    pub transfer_kind: TransferKind,
+    pub transfer_text: String,
+    pub transfer_fraction: f32,
+    pub transfer_opened: usize,
     toasts: ToastManager,
 }
 impl App {
@@ -181,10 +228,7 @@ impl App {
                 .gui
                 .device_width
                 .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH),
-            staging_width: cfg
-                .gui
-                .staging_width
-                .clamp(MIN_STAGING_WIDTH, MAX_STAGING_WIDTH),
+            staging_width: cfg.gui.staging_width.max(MIN_STAGING_WIDTH),
             saved_config: cfg.clone(),
             panels_seeded: false,
             cover_size_text: cfg.cover_size().to_string(),
@@ -215,6 +259,7 @@ impl App {
             per_page: None,
             books: Vec::new(),
             query: String::new(),
+            goto_page: String::new(),
             device_status: None,
             device_path: upload_dir,
             device_tree: HashMap::new(),
@@ -234,6 +279,12 @@ impl App {
             convert_text: String::new(),
             convert_fraction: 0.0,
             convert_opened: 0,
+            transfer_active: false,
+            transfer_popup: false,
+            transfer_kind: TransferKind::Download,
+            transfer_text: String::new(),
+            transfer_fraction: 0.0,
+            transfer_opened: 0,
             toasts: ToastManager::new(),
             covers: CoverCache::default(),
             hovered_book: None,
@@ -258,6 +309,22 @@ impl App {
         if self.tx.send(cmd).is_ok() {
             self.pending += 1;
         }
+    }
+
+    /// The Download/Upload click opens the transfer progress popup: the kind picks
+    /// the title, the placeholder text holds until the worker's first per-book
+    /// event, and the opening frame arms the backdrop/Escape filter exactly like
+    /// the Convert click does.
+    pub fn open_transfer(&mut self, kind: TransferKind) {
+        self.transfer_popup = true;
+        self.transfer_active = true;
+        self.transfer_kind = kind;
+        self.transfer_text = match kind {
+            TransferKind::Download => "starting download".to_string(),
+            TransferKind::Upload => "starting upload".to_string(),
+        };
+        self.transfer_fraction = 0.0;
+        self.transfer_opened = self.frame;
     }
 
     /// A top-level action (nav link, shelf, search) starts a fresh trail: the incoming
@@ -307,6 +374,39 @@ impl App {
         drained
     }
 
+    /// Schedules this frame's repaints: an immediate one when events were
+    /// drained, the `--quit-after` close timer, and a 100 ms heartbeat while
+    /// the worker may still answer.
+    ///
+    /// The heartbeat runs while a command is in flight (`pending`) *or* a
+    /// conversion is running (`convert_active`) *or* a download/upload batch is
+    /// running (`transfer_active`). A conversion streams its progress events
+    /// slowly over a long window while `pending` drops to 0 after the first of
+    /// them (the worker self-queues `ConvertStep`, which never passes through
+    /// `send`), so without `convert_active` the event loop would sleep between
+    /// events and the UI would only refresh when an unrelated window event — a
+    /// mouse move — woke it. A transfer batch does the same with its per-book
+    /// `Ev::TransferProgress` events. Split out of `update` so headless tests
+    /// can drive it without an eframe frame.
+    pub fn schedule_repaints(&self, ctx: &Context, drained: usize) {
+        if drained > 0 {
+            ctx.request_repaint();
+        }
+        if let Some(at) = self.quit_after {
+            let now = std::time::Instant::now();
+            if now >= at {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // eframe only runs `update` when a repaint is scheduled; ask for one
+                // before the deadline so the close is sent.
+                ctx.request_repaint_after((at - now).min(std::time::Duration::from_millis(200)));
+            }
+        }
+        if self.pending > 0 || self.convert_active || self.transfer_active {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
     pub fn apply_event(&mut self, ev: Ev) {
         match ev {
             Ev::Root { nav, shelves } => {
@@ -316,6 +416,7 @@ impl App {
                 self.page = 1;
                 self.next_page = None;
                 self.prev_page = None;
+                self.goto_page.clear();
                 self.status_line = format!(
                     "root: {} links, {} shelves",
                     self.nav.len(),
@@ -340,6 +441,7 @@ impl App {
                 // The active page follows the feed's own URL: a breadcrumb back to page N
                 // of a feed restores page N, not the page-1 reset the click applied.
                 self.page = page_in_url(&url).unwrap_or(1);
+                self.goto_page.clear();
                 // The first next link pins the page-link template: its page parameter
                 // says which page the link points at, so any page is reachable from it.
                 if self.first_next.is_none() {
@@ -409,6 +511,7 @@ impl App {
                 self.status_line = msg.clone();
                 self.toasts.toast(msg);
                 self.busy = false;
+                self.end_transfer();
             }
             Ev::Staged { files, msg } => {
                 let n = files.len();
@@ -423,6 +526,7 @@ impl App {
                     self.toasts.toast(msg);
                 }
                 self.busy = false;
+                self.end_transfer();
             }
             Ev::Converted { reports, msg } => {
                 self.summary = reports;
@@ -437,6 +541,17 @@ impl App {
             Ev::ConversionProgress { text, fraction } => {
                 self.convert_text = text;
                 self.convert_fraction = fraction;
+            }
+            Ev::TransferProgress { text, fraction } => {
+                // The flag re-arms on every event: the batch keeps the frame
+                // loop alive and the status line fresh while the popup is
+                // dismissed, and `pending` has already drained to 0.
+                self.transfer_active = true;
+                self.transfer_text = text.clone();
+                self.transfer_fraction = fraction;
+                // The status bar mirrors the popup, so the per-book progress
+                // stays visible while the popup is dismissed.
+                self.status_line = text;
             }
             Ev::Info(msg) => {
                 self.status_line = msg.clone();
@@ -455,13 +570,24 @@ impl App {
             Ev::Warn(msg) => {
                 self.status_line = msg.clone();
                 self.toasts.toast(msg);
+                self.end_transfer();
             }
             Ev::Error(msg) => {
                 self.status_line = msg.clone();
                 self.toasts.error(msg);
                 self.busy = false;
+                self.end_transfer();
             }
         }
+    }
+
+    /// The download/upload batch ended — its terminal event (`Ev::Staged`,
+    /// `Ev::Uploaded`, or the failure event) is the only signal the popup gets:
+    /// the heartbeat flag and the popup both go. A staging scan with no batch
+    /// running leaves both already false.
+    fn end_transfer(&mut self) {
+        self.transfer_active = false;
+        self.transfer_popup = false;
     }
 
     pub fn render(&mut self, ctx: &Context) {
@@ -543,19 +669,31 @@ impl App {
             }
         }
 
+        // The book list keeps `MIN_BOOKS_WIDTH`: cap each side panel's drag limit so
+        // the two together never take more than `avail - MIN_BOOKS_WIDTH`. The
+        // read-back widths are last frame's, and dragging one separator moves only
+        // that panel, so the other panel's width is stable through a drag. Each cap
+        // stays at its panel's own minimum when the window is too narrow for both.
+        let avail = ctx.available_rect().width();
+        let max_staging = (avail - self.device_width - MIN_BOOKS_WIDTH).max(MIN_STAGING_WIDTH);
+        let max_device = (avail - self.staging_width - MIN_BOOKS_WIDTH)
+            .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH);
+
         SidePanel::right("device")
             .resizable(true)
             .min_width(MIN_DEVICE_WIDTH)
-            .max_width(MAX_DEVICE_WIDTH)
-            .default_width(self.device_width)
+            .max_width(max_device)
+            // Clamped into the range: `default_width` widens the range to fit its
+            // value, which would undo the cap.
+            .default_width(self.device_width.min(max_device))
             .show(ctx, |ui| self.render_device(ui));
         // `device` is shown first, so it stays the outermost right panel and staging
         // lands between the central book list and the device panel.
         SidePanel::right("staging")
             .resizable(true)
             .min_width(MIN_STAGING_WIDTH)
-            .max_width(MAX_STAGING_WIDTH)
-            .default_width(self.staging_width)
+            .max_width(max_staging)
+            .default_width(self.staging_width.min(max_staging))
             .show(ctx, |ui| self.render_staging(ui));
 
         // The widths the separators are at now, read back from egui's panel state,
@@ -571,7 +709,10 @@ impl App {
                 egui::Id::from("staging"),
                 &mut self.staging_width,
                 MIN_STAGING_WIDTH,
-                MAX_STAGING_WIDTH,
+                // No upper limit of its own; egui has already clamped the panel to
+                // the book list's floor and the width left over beside the device
+                // pane.
+                f32::INFINITY,
             ),
         ] {
             let panel =
@@ -587,6 +728,7 @@ impl App {
         self.render_settings(ctx);
         self.render_new_folder(ctx);
         self.render_convert_progress(ctx);
+        self.render_transfer_progress(ctx);
         self.render_summary(ctx);
         self.toasts.show(ctx);
     }
@@ -594,22 +736,8 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.drain_events() > 0 {
-            ctx.request_repaint();
-        }
-        if let Some(at) = self.quit_after {
-            let now = std::time::Instant::now();
-            if now >= at {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                // eframe only runs `update` when a repaint is scheduled; ask for one
-                // before the deadline so the close is sent.
-                ctx.request_repaint_after((at - now).min(std::time::Duration::from_millis(200)));
-            }
-        }
-        if self.pending > 0 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
+        let drained = self.drain_events();
+        self.schedule_repaints(ctx, drained);
         self.render(ctx);
     }
 

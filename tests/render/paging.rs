@@ -383,3 +383,81 @@ fn paging_a_magic_shelf_stays_on_that_shelf() {
         other => panic!("expected OpenFeed, got {other:?}"),
     }
 }
+
+#[test]
+fn goto_page_field_jumps_to_the_typed_page() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = mpsc::channel(8);
+    let mut app = App::new(tx, ev_rx, Config::default());
+    drain_startup(&mut rx);
+    // 2500 books at 50 per page: 50 pages, so the go-to field shares the paging row.
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1?page=1&size=50".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: Some("http://opds.local/shelf/1?page=2&size=50".to_string()),
+        prev: None,
+        total: Some(2500),
+        per_page: Some(50),
+    });
+    let ctx = egui::Context::default();
+    let out = render(&ctx, &mut app, 2);
+    // The field sits beside the numbers, inside the books pane.
+    let pos = text_center(&out, "Go to page").expect("go-to field painted");
+    assert!(
+        pos.x < 585.0,
+        "the go-to field is not in the books pane: {pos}"
+    );
+    click(&ctx, &mut app, pos);
+    app.goto_page = "20".to_string();
+    render(&ctx, &mut app, 1);
+    press_key(&ctx, &mut app, egui::Key::Enter);
+    assert_eq!(app.page, 20, "Enter jumps to the typed page");
+    assert_eq!(app.goto_page, "", "the field clears after the jump");
+    match recv_cmd(&mut rx) {
+        Cmd::OpenFeed { url, title } => {
+            assert_eq!(url, "http://opds.local/shelf/1?page=20&size=50");
+            assert_eq!(title, "Sci-Fi");
+        }
+        other => panic!("expected OpenFeed, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_sibling_window_widens_with_the_pane() {
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1?page=14&size=50".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: Some("http://opds.local/shelf/1?page=15&size=50".to_string()),
+        prev: None,
+        total: Some(2500),
+        per_page: Some(50),
+    });
+    assert_eq!(app.page, 14, "the page follows the feed URL");
+
+    // A wide pane fits four siblings per side: 10…18 around page 14 of 50.
+    let ctx = egui::Context::default();
+    let wide = render_with_width(&ctx, &mut app, 2, 1600.0);
+    assert!(
+        text_center(&wide, "10").is_some(),
+        "the wide pane widens the window left"
+    );
+    assert!(
+        text_center(&wide, "18").is_some(),
+        "the wide pane widens the window right"
+    );
+
+    // The 1150-wide test screen only fits the default one sibling per side.
+    let ctx = egui::Context::default();
+    let narrow = render(&ctx, &mut app, 2);
+    assert!(
+        text_center(&narrow, "12").is_none(),
+        "the narrow pane keeps one sibling per side"
+    );
+    assert!(
+        text_center(&narrow, "13").is_some(),
+        "the current page's neighbours stay"
+    );
+}

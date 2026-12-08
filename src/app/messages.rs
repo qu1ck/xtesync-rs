@@ -37,6 +37,10 @@ pub enum Cmd {
     /// Stop the running conversion after the current book; the worker answers with
     /// `Ev::Converted` carrying the reports of the books done so far.
     CancelConvert,
+    /// Stop the running download/upload batch after the current book, like
+    /// [`CancelConvert`] does for conversion; the batch's terminal event answers
+    /// with the cancelled summary, which is what closes the popup.
+    CancelTransfer,
     /// Delete every file in the staging dir.
     ClearStaging,
     /// Upload every ticked staged file to `dest` (the folder picked in the tree).
@@ -95,6 +99,15 @@ pub enum Ev {
         text: String,
         fraction: f32,
     },
+    /// One book of a download or upload batch, for the transfer progress popup: the
+    /// line the worker reported ("Downloading book 2/5 [Dune.epub]") and the fraction
+    /// of books done before this one. Per-book only, never bytes; the batch's own
+    /// terminal event (`Ev::Staged`, `Ev::Uploaded`, or the failure event) closes
+    /// the popup.
+    TransferProgress {
+        text: String,
+        fraction: f32,
+    },
     Info(String),
     Warn(String),
     Error(String),
@@ -147,6 +160,7 @@ pub(crate) fn status_words(cmd: &Cmd) -> String {
         Cmd::ConvertStaged => "converting staged books".to_string(),
         Cmd::ConvertStep => "converting staged books".to_string(),
         Cmd::CancelConvert => "cancelling conversion".to_string(),
+        Cmd::CancelTransfer => "cancelling transfer".to_string(),
         Cmd::ClearStaging => "clearing staging dir".to_string(),
         Cmd::UploadStaged(idxs, dest) => format!("uploading {} books to {dest}", idxs.len()),
         Cmd::DeviceDownload(path) => {

@@ -79,24 +79,32 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
         "the device drag changed the staging panel's width"
     );
 
-    // Staging's own limits, at both ends. Staging now spans 401..790 (device 360), so
-    // its separator is its left edge at x = 401. Pressing at 402 and dragging 400px
-    // left asks for 790 - 2 = 788, past the 600 maximum, so the limit binds and the
-    // panel stops at 600. Dragging one panel's separator moves only that panel.
+    // The book list's floor binds: staging's drag limit is capped at
+    // 1150 - device - 250, so with the device pane at 360 staging stops at 540 even
+    // though the pointer asks for 788. It spans 401..790 (device 360), so its
+    // separator is its left edge at x = 401; pressing at 402 and dragging 400px left
+    // puts the pointer at 2. Dragging one panel's separator moves only that panel.
     drag_separator(&ctx, &mut app, 402.0, -400.0);
     assert_eq!(
-        app.staging_width, 600.0,
-        "the staging panel ran past its maximum"
+        app.staging_width, 540.0,
+        "the staging panel did not stop at the book list's floor"
+    );
+    assert_eq!(
+        app.device_width, 360.0,
+        "the staging drag moved the device pane's edge"
     );
 
-    // A right drag of the same separator (now at 790 - 600 = 190) asks for
-    // 790 - 592 = 198, under the 265 minimum, so the panel stops at that limit.
-    // Pressing at 192, 2px inside the panel and clear of the book panel's edge,
-    // keeps the book panel's width the only thing that changes.
-    drag_separator(&ctx, &mut app, 192.0, 400.0);
-    assert_eq!(
-        app.staging_width, 265.0,
-        "the staging panel shrank below its minimum"
+    // The staging minimum still binds: the separator is now at 790 - 540 = 250, so
+    // pressing at 252, 2px inside the panel, and dragging 400px right puts the
+    // pointer at 652, asking for 790 - 652 = 138, under the 250 minimum, so the
+    // panel stops at its floor. The floor is the drag limit or the width the bottom
+    // action row (Clear, Select all, Select none) needs to lay out, whichever is
+    // larger; the panel never follows the pointer below it.
+    drag_separator(&ctx, &mut app, 252.0, 400.0);
+    assert!(
+        (250.0..=300.0).contains(&app.staging_width),
+        "the staging panel followed the pointer below its minimum: {}",
+        app.staging_width
     );
     assert_eq!(
         app.device_width, 360.0,
@@ -113,9 +121,13 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
     // The exit hook, `App::save`, is the app's only write.
     app.save_on_exit();
     let saved = Config::load().expect("config file written at exit");
+    assert!(
+        (250.0..=300.0).contains(&saved.gui.staging_width),
+        "the staging width the app exits with is wrong: {}",
+        saved.gui.staging_width
+    );
     assert_eq!(
-        (saved.gui.staging_width, saved.gui.device_width),
-        (265.0, 360.0),
+        saved.gui.device_width, 360.0,
         "the widths the app exits with are written to the config file"
     );
 
@@ -182,9 +194,14 @@ fn config_panel_widths_are_clamped_to_the_drag_limits() {
     let mut app = App::new(tx, ev_rx, cfg);
     let ctx = egui::Context::default();
     let _ = render(&ctx, &mut app, 2);
-    assert_eq!(
-        (app.staging_width, app.device_width),
-        (265.0, 700.0),
-        "out-of-range config widths are clamped to the separator limits at startup"
+    assert!(
+        app.staging_width >= 250.0,
+        "the out-of-range staging width was not raised to the minimum: {}",
+        app.staging_width
+    );
+    assert!(
+        app.device_width <= 700.0,
+        "the out-of-range device width was not clamped to its maximum: {}",
+        app.device_width
     );
 }

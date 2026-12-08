@@ -3,6 +3,7 @@
 use crate::http::{LastLog, send_and_record};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// `GET /api/status` response.
@@ -134,14 +135,36 @@ impl DeviceClient {
     }
 
     /// `POST /upload` multipart. Without `overwrite`, an existing name fails with 400.
+    ///
+    /// The local file name goes through [`sanitize_device_name`]: the device
+    /// filesystem refuses reserved characters, so `Book?.epub` would otherwise
+    /// fail with "Failed to create file on SD card". The mapping is
+    /// deterministic - the same local name always lands on the same device
+    /// name - so re-uploading a book replaces its copy on the device. A batch
+    /// uploading several files resolves names that sanitize to the same device
+    /// name itself, via [`unique_device_name`] and [`Self::upload_named`].
     pub async fn upload(&self, local: &Path, dest_dir: &str, overwrite: bool) -> Result<String> {
-        let url = format!("{}/upload", self.base);
-        let file = std::fs::read(local).with_context(|| format!("reading {}", local.display()))?;
         let name = local
             .file_name()
             .context("local file has no name")?
             .to_string_lossy()
             .to_string();
+        self.upload_named(local, &name, dest_dir, overwrite).await
+    }
+
+    /// Uploads `local` under `name`; `name` goes through
+    /// [`sanitize_device_name`] again (sanitizing is idempotent), so a device
+    /// name the caller already computed can be passed verbatim.
+    pub async fn upload_named(
+        &self,
+        local: &Path,
+        name: &str,
+        dest_dir: &str,
+        overwrite: bool,
+    ) -> Result<String> {
+        let url = format!("{}/upload", self.base);
+        let file = std::fs::read(local).with_context(|| format!("reading {}", local.display()))?;
+        let name = sanitize_device_name(name);
         let form = reqwest::multipart::Form::new().part(
             "file",
             reqwest::multipart::Part::bytes(file).file_name(name),
@@ -189,14 +212,16 @@ impl DeviceClient {
         Ok(())
     }
 
-    /// `POST /mkdir`.
-    pub async fn mkdir(&self, parent: &str, name: &str) -> Result<()> {
+    /// `POST /mkdir`. Returns the folder name the device created, which
+    /// [`sanitize_device_name`] may have changed.
+    pub async fn mkdir(&self, parent: &str, name: &str) -> Result<String> {
+        let name = sanitize_device_name(name);
         let url = format!("{}/mkdir", self.base);
         let resp = send_and_record(
             &self.last,
             self.http
                 .post(&url)
-                .form(&[("path", parent), ("name", name)]),
+                .form(&[("path", parent), ("name", name.as_str())]),
             "POST",
             &url,
             "",
@@ -207,8 +232,105 @@ impl DeviceClient {
         if !status.is_success() {
             bail!("mkdir {name} in {parent} failed ({status}): {body}");
         }
-        Ok(())
+        Ok(name)
     }
+}
+
+/// `FAT_MAX_LFN_LENGTH` (greiman/SdFat `src/common/FsStructs.h`): the longest
+/// name the device filesystem creates, counted in UTF-16 code units.
+const MAX_LFN_LEN: usize = 255;
+
+/// The name the device filesystem accepts, derived from `name`.
+///
+/// Two layers reject characters, both read from the CrossPoint 2.0.0 firmware
+/// and greiman/SdFat 2.3.1 (the library the firmware uses for the SD card):
+///
+/// - `FsHelpers::isSafePathComponent` refuses an empty name, `/`, `\`, `.` and
+///   `..` ("Invalid file name").
+/// - `FatFile::parsePathName` refuses any name whose long form holds a byte
+///   `< 0x20` or one of `" * / : < > ? \ |` (`lfnReservedChar`,
+///   `src/common/FsStructs.h`); the failed open surfaces as "Failed to create
+///   file on SD card". A name over `MAX_LFN_LEN` UTF-16 code units fails the
+///   same way.
+///
+/// Every rejected character becomes `-` (the firmware's own replacement in
+/// `FsHelpers::sanitizePathComponentForFat32`); an over-long name keeps its
+/// extension and is truncated before it. Everything else - spaces, punctuation,
+/// non-ASCII titles - passes through unchanged.
+pub(crate) fn sanitize_device_name(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if c < '\x20' || matches!(c, '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    truncate_lfn(&replaced)
+}
+
+/// UTF-16 code units SdFat counts against `MAX_LFN_LEN`; a supplementary code
+/// point counts two.
+fn utf16_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| if (c as u32) <= 0xFFFF { 1 } else { 2 })
+        .sum()
+}
+
+/// Truncates to `MAX_LFN_LEN` UTF-16 code units, keeping the extension (the
+/// part after the last `.`, when there is one past position 0).
+fn truncate_lfn(name: &str) -> String {
+    if utf16_len(name) <= MAX_LFN_LEN {
+        return name.to_string();
+    }
+    if let Some(i) = name.rfind('.').filter(|i| *i > 0) {
+        let (stem, ext) = name.split_at(i);
+        let ext_len = utf16_len(ext);
+        if ext_len < MAX_LFN_LEN {
+            let mut out = truncate_to_utf16(stem, MAX_LFN_LEN - ext_len);
+            out.push_str(ext);
+            return out;
+        }
+    }
+    truncate_to_utf16(name, MAX_LFN_LEN)
+}
+
+fn truncate_to_utf16(s: &str, budget: usize) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut used = 0;
+    for c in s.chars() {
+        let w = if (c as u32) <= 0xFFFF { 1 } else { 2 };
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
+}
+
+/// `name` when free, else the first `Stem (n).ext` variant that is not.
+///
+/// The upload batch uses this to keep two staged files that sanitize to the
+/// same device name (`Twin?.epub`, `Twin*.epub`) from replacing each other.
+pub(crate) fn unique_device_name(name: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(name) {
+        return name.to_string();
+    }
+    let ext_start = name.rfind('.').filter(|i| *i > 0);
+    for n in 2.. {
+        let candidate = match ext_start {
+            Some(i) => format!("{} ({}){}", &name[..i], n, &name[i..]),
+            None => format!("{name} ({n})"),
+        };
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    // `taken` is finite, so the loop above always finds a free variant.
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -246,5 +368,48 @@ mod tests {
         assert_eq!(files[0].name, "MyBook.epub");
         assert!(files[0].is_epub);
         assert!(files[1].is_directory);
+    }
+
+    #[test]
+    fn sanitize_replaces_device_reserved_characters() {
+        assert_eq!(
+            sanitize_device_name(
+                "Free Vacation? Free Use. A Resort Story (Free Use Vacations Book 1).opt.epub"
+            ),
+            "Free Vacation- Free Use. A Resort Story (Free Use Vacations Book 1).opt.epub"
+        );
+        assert_eq!(
+            sanitize_device_name("a\"b*c/d:e<f>g?h|i\\j"),
+            "a-b-c-d-e-f-g-h-i-j"
+        );
+        assert_eq!(sanitize_device_name("tab\there\n"), "tab-here-");
+        // Everything else passes through, non-ASCII included.
+        assert_eq!(
+            sanitize_device_name("Жизнь! [Complete] (2021) {rev}.epub"),
+            "Жизнь! [Complete] (2021) {rev}.epub"
+        );
+        assert_eq!(sanitize_device_name("emoji🎉.epub"), "emoji🎉.epub");
+    }
+
+    #[test]
+    fn sanitize_truncates_to_255_utf16_units_keeping_the_extension() {
+        let out = sanitize_device_name(&format!("{}{}", "L".repeat(300), ".epub"));
+        assert_eq!(out, format!("{}{}", "L".repeat(250), ".epub"));
+        // Exactly at the limit: untouched. A supplementary code point counts two.
+        let at_limit = format!("{}{}", "L".repeat(250), ".epub");
+        assert_eq!(sanitize_device_name(&at_limit), at_limit);
+        let out = sanitize_device_name(&format!("{}{}", "🎉".repeat(126), ".epub"));
+        assert_eq!(utf16_len(&out), 255);
+        assert!(out.ends_with(".epub"));
+    }
+
+    #[test]
+    fn unique_name_avoids_taken_names() {
+        let taken: HashSet<String> = ["Book-.epub".to_string(), "Book- (2).epub".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(unique_device_name("Other.epub", &taken), "Other.epub");
+        assert_eq!(unique_device_name("Book-.epub", &taken), "Book- (3).epub");
+        assert_eq!(unique_device_name("noext", &HashSet::new()), "noext");
     }
 }

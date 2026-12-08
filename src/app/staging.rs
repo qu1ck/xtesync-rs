@@ -4,14 +4,20 @@
 use armas::ext::ArmasContextExt;
 use egui::Ui;
 
-use crate::app::{App, Cmd};
+use crate::app::{App, Cmd, TransferKind};
 use crate::ui::{self, small_button, small_secondary};
 
 impl App {
     pub(crate) fn render_staging(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if small_button(ui, ">>") {
+                let n = self.selected_books.len();
                 self.send(Cmd::DownloadSelected(self.selected_books.clone()));
+                // The progress popup opens with the batch; an empty selection
+                // only draws the worker's warning, so it gets no popup.
+                if n > 0 {
+                    self.open_transfer(TransferKind::Download);
+                }
             }
             if small_button(ui, "Convert") {
                 self.send(Cmd::ConvertStaged);
@@ -21,10 +27,14 @@ impl App {
                 self.convert_opened = self.frame;
             }
             if small_button(ui, ">>") {
+                let n = self.selected_staged.len();
                 self.send(Cmd::UploadStaged(
                     self.selected_staged.clone(),
                     self.device_path.clone(),
                 ));
+                if n > 0 {
+                    self.open_transfer(TransferKind::Upload);
+                }
             }
         });
         ui.add_space(6.0);
@@ -33,6 +43,7 @@ impl App {
         ui::fill_list(ui, "staging_list", ui::ACTION_ROW_H, |ui| {
             for (i, f) in staged.iter().enumerate() {
                 let ticked = self.selected_staged.contains(&i);
+                let supported = crate::epub::is_supported(&f.name);
                 let label = format!("{} ({} KiB)", f.name, f.size / 1024);
                 // A row is a full-width clickable strip painted with the pane's shared
                 // selection look, exactly like a device tree row.
@@ -50,12 +61,17 @@ impl App {
                     egui::Align2::LEFT_CENTER,
                     &label,
                     font.clone(),
-                    theme.foreground(),
+                    // Unsupported names render in the muted colour; Convert drops
+                    // these files from its queue, so the row says so at a glance.
+                    if supported {
+                        theme.foreground()
+                    } else {
+                        theme.muted_foreground()
+                    },
                 );
-                if !crate::epub::is_supported(&f.name) {
-                    // Convert drops this file from its queue, so the row says why: the
-                    // warning rides straight after the label in the pane's secondary
-                    // colour, and the row stays tickable for upload.
+                if !supported {
+                    // The warning rides straight after the label in the pane's
+                    // secondary colour, and the row stays tickable for upload.
                     ui.painter().text(
                         egui::pos2(base.right(), rect.center().y),
                         egui::Align2::LEFT_CENTER,

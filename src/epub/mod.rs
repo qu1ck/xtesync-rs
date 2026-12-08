@@ -194,6 +194,14 @@ pub fn is_supported(name: &str) -> bool {
     lower.ends_with(".epub") || lower.ends_with(".fb2")
 }
 
+/// An already-optimized book: the `.opt.epub` suffix the converter appends to
+/// its output (`A.epub` → `A.opt.epub`, in the GUI batch and in `xteconvert`).
+/// A batch conversion skips these names instead of running the pipeline a
+/// second time on them.
+pub fn is_optimized(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".opt.epub")
+}
+
 /// Run the full pipeline on one file; `input` stays untouched, `output` is
 /// written as a valid EPUB. `book` is the `(index, total)` position of this
 /// book in a batch, used for the per-step progress log. `progress`, when given,

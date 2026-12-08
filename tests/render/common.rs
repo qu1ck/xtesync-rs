@@ -3,7 +3,7 @@
 
 pub use egui::{RawInput, Vec2};
 pub use tokio::sync::mpsc;
-pub use xtesync::app::{App, Cmd, Ev, SettingsTab, StagedFile};
+pub use xtesync::app::{App, Cmd, Ev, SettingsTab, StagedFile, TransferKind};
 pub use xtesync::config::{Config, ServerConfig};
 pub use xtesync::device::{DeviceStatus, FileEntry};
 pub use xtesync::opds::{Entry, Link, Nav, Shelf};
@@ -205,13 +205,25 @@ pub fn text_color(out: &egui::FullOutput, needle: &str) -> Option<egui::Color32>
 }
 
 pub fn render(ctx: &egui::Context, app: &mut App, frames: usize) -> egui::FullOutput {
+    render_with_width(ctx, app, frames, 1150.0)
+}
+
+/// `render` on a screen of the given width; the panels keep their configured widths,
+/// so the book pane is `width - device_width - staging_width - 16` (the central
+/// panel's 8 px margins).
+pub fn render_with_width(
+    ctx: &egui::Context,
+    app: &mut App,
+    frames: usize,
+    width: f32,
+) -> egui::FullOutput {
     let mut out = None;
     for i in 0..frames {
         let input = if i == 0 {
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    Vec2::new(1150.0, 1080.0),
+                    Vec2::new(width, 1080.0),
                 )),
                 ..Default::default()
             }
