@@ -14,21 +14,23 @@ fn settings_modal_shows_every_config_field() {
         "General",
         "Conversion",
         "OPDS servers",
-        "name",
+        "Server name",
         "+",
         "−",
-        "base_url",
-        "username",
-        "password",
-        "manual_host",
-        "device web server is on port 80",
-        "upload_dir",
-        "staging_dir",
-        "Book cover thumbnail height (px, 30-1000)",
-        "cover_size",
+        "Server URL",
+        "Username",
+        "Password",
+        "Device IP address",
+        "blank = auto-discover",
+        "Upload directory",
+        "Paths",
+        "Staging directory",
+        "Display",
+        "Cover thumbnail height (px)",
         "250",
-        "dark",
-        "light",
+        "Theme",
+        "Dark",
+        "Light",
         "Save",
         "Cancel",
     ] {
@@ -38,7 +40,7 @@ fn settings_modal_shows_every_config_field() {
     // the General tab the modal opens with.
     for needle in [
         "Optimization",
-        "target display",
+        "Target device",
         "grayscale",
         "strip store metadata",
     ] {
@@ -167,7 +169,7 @@ fn clicking_a_field_inside_the_modal_keeps_it_open() {
     click(
         &ctx,
         &mut app,
-        text_center(&out, "base_url").expect("base_url field painted"),
+        text_center(&out, "Server URL").expect("Server URL label painted"),
     );
     assert!(
         app.settings_open,
@@ -389,7 +391,7 @@ fn pressing_escape_closes_the_settings_modal() {
     click(
         &ctx,
         &mut app,
-        text_center_lowest(&out, "base_url").expect("base_url label painted"),
+        text_center_lowest(&out, "Server URL").expect("Server URL label painted"),
     );
     assert!(app.settings_open, "the label click kept the modal open");
     press_key(&ctx, &mut app, egui::Key::Escape);
@@ -425,7 +427,7 @@ fn clicking_a_card_label_keeps_the_modal_open() {
     click(
         &ctx,
         &mut app,
-        text_center_lowest(&out, "base_url").expect("base_url label painted"),
+        text_center_lowest(&out, "Server URL").expect("Server URL label painted"),
     );
     assert!(
         app.settings_open,
@@ -591,9 +593,9 @@ fn conversion_tab_shows_the_pipeline_switches() {
     );
     let text = painted_text(&render(&ctx, &mut app, 1));
     for needle in [
-        "target display",
-        "image pipeline",
-        "text & structure",
+        "Target device",
+        "Image pipeline",
+        "Text & structure",
         "X4 (480x800)",
         "X3 (528x792)",
         "convert images to baseline JPEG",
@@ -619,7 +621,7 @@ fn conversion_tab_shows_the_pipeline_switches() {
         );
     }
     assert!(
-        !text.contains("base_url"),
+        !text.contains("Server URL"),
         "General fields stayed visible on the Conversion tab:\n{text}"
     );
     // The tab strip switches back.
@@ -631,7 +633,7 @@ fn conversion_tab_shows_the_pipeline_switches() {
     );
     let text = painted_text(&render(&ctx, &mut app, 1));
     assert!(
-        text.contains("base_url"),
+        text.contains("Server URL"),
         "the General tab came back:\n{text}"
     );
     assert!(
@@ -763,7 +765,7 @@ fn opening_settings_resets_to_the_general_tab() {
         "the reopened modal starts on General"
     );
     let text = painted_text(&out);
-    assert!(text.contains("base_url"), "General body painted:\n{text}");
+    assert!(text.contains("Server URL"), "General body painted:\n{text}");
     assert!(
         !text.contains("grayscale"),
         "conversion fields are not on the reopened General tab:\n{text}"
@@ -1239,8 +1241,8 @@ fn modal_cards_size_to_their_content() {
     let client = ctx.input(|i| i.content_rect());
     let card = card_height(&out, "Settings", "Save");
     assert!(
-        card < client.height() - 300.0,
-        "the General tab is seven rows of fields, not a full-height card: card {card}, client {}",
+        card < client.height() - 240.0,
+        "the General tab is a server list plus three short field sections, not a full-height card: card {card}, client {}",
         client.height()
     );
 

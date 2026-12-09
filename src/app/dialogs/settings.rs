@@ -1,5 +1,5 @@
 //! The Settings modal: the General tab's server list, device, paths, theme and
-//! cover fields, and the Conversion tab's target display and pipeline toggles.
+//! cover fields, and the Conversion tab's target device and pipeline toggles.
 
 use armas::prelude::*;
 use egui::Context;
@@ -31,8 +31,8 @@ impl App {
             ModalSpec {
                 id: "settings_modal",
                 title: "Settings".to_string(),
-                // Dialog pads 24 per side, so 560 fits the widest row (the 360-wide
-                // base_url input plus its label).
+                // Dialog pads 24 per side, so 560's 512 of content fits the widest row:
+                // the server list panel plus its two-column field grid.
                 size: DialogSize::Custom(560.0),
                 primary: "Save",
                 opened: self.settings_opened_frame,
@@ -164,22 +164,22 @@ impl App {
                                                     let w = ui.available_width();
                                                     if col == 0 {
                                                         crate::ui::TextField::new("server name")
-                                                            .label("name")
+                                                            .label("Server name")
                                                             .width(w)
                                                             .show(ui, &mut s.name);
                                                         crate::ui::TextField::new("username")
-                                                            .label("username")
+                                                            .label("Username")
                                                             .width(w)
                                                             .show(ui, &mut s.username);
                                                     } else {
                                                         crate::ui::TextField::new(
                                                             "http://host:6060/api/v1/opds",
                                                         )
-                                                        .label("base_url")
+                                                        .label("Server URL")
                                                         .width(w)
                                                         .show(ui, &mut s.base_url);
                                                         crate::ui::TextField::new("password")
-                                                            .label("password")
+                                                            .label("Password")
                                                             .password(true)
                                                             .width(w)
                                                             .show(ui, &mut s.password);
@@ -190,47 +190,59 @@ impl App {
                                     });
                                 });
                                 self.settings_server = sel;
-                                ui.horizontal(|ui| {
-                                    ui.label("Crosspoint device");
-                                    ui.label(
-                                "manual_host (discovery fallback; device web server is on port 80)",
-                            );
-                                    crate::ui::TextField::new("manual_host")
-                                        .width(210.0)
-                                        .show(ui, &mut d.device.manual_host);
+                                // The fields below sit in the same two-column grid the
+                                // server fields use, each filling its column's width, so
+                                // every field in the form is the same width.
+                                ui.add_space(8.0);
+                                ui.label("Device");
+                                ui.columns(2, |uis| {
+                                    for (col, ui) in uis.iter_mut().enumerate() {
+                                        let w = ui.available_width();
+                                        if col == 0 {
+                                            crate::ui::TextField::new("blank = auto-discover")
+                                                .label("Device IP address")
+                                                .width(w)
+                                                .show(ui, &mut d.device.manual_host);
+                                        } else {
+                                            crate::ui::TextField::new("/Books")
+                                                .label("Upload directory")
+                                                .width(w)
+                                                .show(ui, &mut d.device.upload_dir);
+                                        }
+                                    }
                                 });
-                                ui.horizontal(|ui| {
-                                    ui.label("upload_dir");
-                                    crate::ui::TextField::new("/Books")
-                                        .width(110.0)
-                                        .show(ui, &mut d.device.upload_dir);
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Paths");
-                                    ui.label("staging_dir");
+                                ui.add_space(8.0);
+                                ui.label("Paths");
+                                ui.columns(2, |uis| {
+                                    let w = uis[0].available_width();
                                     crate::ui::TextField::new("$HOME/.cache/xtesync")
-                                        .width(360.0)
-                                        .show(ui, &mut d.paths.staging_dir);
+                                        .label("Staging directory")
+                                        .width(w)
+                                        .show(&mut uis[0], &mut d.paths.staging_dir);
                                 });
-                                ui.horizontal(|ui| {
-                                    ui.label("Theme");
-                                    if ui.selectable_label(d.gui.theme == "dark", "dark").clicked()
-                                    {
-                                        d.gui.theme = "dark".to_string();
-                                    }
-                                    if ui
-                                        .selectable_label(d.gui.theme == "light", "light")
-                                        .clicked()
-                                    {
-                                        d.gui.theme = "light".to_string();
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Book cover thumbnail height (px, 30-1000)");
+                                ui.add_space(8.0);
+                                ui.label("Display");
+                                ui.columns(2, |uis| {
+                                    let w = uis[0].available_width();
                                     crate::ui::TextField::new("250")
-                                        .label("cover_size")
-                                        .width(110.0)
-                                        .show(ui, &mut self.cover_size_text);
+                                        .label("Cover thumbnail height (px)")
+                                        .width(w)
+                                        .show(&mut uis[0], &mut self.cover_size_text);
+                                    uis[1].label("Theme");
+                                    uis[1].horizontal(|ui| {
+                                        if ui
+                                            .selectable_label(d.gui.theme == "dark", "Dark")
+                                            .clicked()
+                                        {
+                                            d.gui.theme = "dark".to_string();
+                                        }
+                                        if ui
+                                            .selectable_label(d.gui.theme == "light", "Light")
+                                            .clicked()
+                                        {
+                                            d.gui.theme = "light".to_string();
+                                        }
+                                    });
                                 });
                                 // The rows' rects, one per row plus the gaps between them.
                                 ui.cursor().min.y - ui.max_rect().min.y
@@ -238,7 +250,7 @@ impl App {
                             SettingsTab::Conversion => {
                                 let preset = ui
                                     .horizontal(|ui| {
-                                        ui.label("target display");
+                                        ui.label("Target device");
                                         if ui
                                             .selectable_label(
                                                 d.optimize.device == "x4",
@@ -270,7 +282,7 @@ impl App {
                                 // height and would grow it every frame.
                                 let columns = ui.columns(2, |cols| {
                                     let (left, right) = cols.split_at_mut(1);
-                                    left[0].label("image pipeline");
+                                    left[0].label("Image pipeline");
                                     for (on, label) in [
                                         (&mut d.optimize.images, "convert images to baseline JPEG"),
                                         (&mut d.optimize.grayscale, "grayscale"),
@@ -286,7 +298,7 @@ impl App {
                                     ] {
                                         left[0].checkbox(on, label);
                                     }
-                                    right[0].label("text & structure");
+                                    right[0].label("Text & structure");
                                     for (on, label) in [
                                         (
                                             &mut d.optimize.strip_attrs,

@@ -336,7 +336,7 @@ fn every_text_field_placeholder_is_muted_in_the_dark_theme() {
     for needle in [
         "Search books",
         "http://host:6060/api/v1/opds",
-        "manual_host",
+        "blank = auto-discover",
         "/Books",
         "$HOME/.cache/xtesync",
         "250",
