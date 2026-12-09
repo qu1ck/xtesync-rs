@@ -140,21 +140,6 @@ pub fn text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
     })
 }
 
-pub fn text_center_rightmost(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
-    out.shapes
-        .iter()
-        .filter_map(|clipped| {
-            if let egui::epaint::Shape::Text(text) = &clipped.shape
-                && text.galley.text() == needle
-            {
-                Some(text.pos + text.galley.rect.size() / 2.0)
-            } else {
-                None
-            }
-        })
-        .max_by(|a, b| a.x.total_cmp(&b.x))
-}
-
 pub fn text_center_lowest(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
     out.shapes
         .iter()

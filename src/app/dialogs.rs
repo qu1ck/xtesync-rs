@@ -465,11 +465,14 @@ impl App {
         }
     }
 
-    /// Conversion summary modal: one block per book — what the pipeline changed,
-    /// per the epubkit report counts, plus the size change. The report list is a
-    /// scroll area clamped to the window's client height (minus the header/footer
-    /// allowance), so with a long batch the `Close` button stays on screen.
-    /// `Close` (the primary button), Escape, or a backdrop click dismisses it.
+    /// Conversion summary modal: a table with one row per book of the batch —
+    /// the book's name (no format extension, no `.opt` marker), the number of
+    /// images the pipeline processed, and the optimized size in KB with its
+    /// share of the original. A failed book's row carries its error in place of
+    /// the size. The table is a scroll area clamped to the window's client
+    /// height (minus the header/footer allowance), so with a long batch the
+    /// `Close` button stays on screen. `Close` (the primary button), Escape, or
+    /// a backdrop click dismisses it.
     pub(crate) fn render_summary(&mut self, ctx: &Context) {
         if !self.summary_open {
             return;
@@ -485,22 +488,37 @@ impl App {
                 frame: self.frame,
             },
             |ui, max_h| {
-                // The report list scrolls inside the card's height budget, so `Close` is
+                // The table scrolls inside the card's height budget, so `Close` is
                 // always on screen.
                 let list = egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
                     .max_height(max_h)
                     .show(ui, |ui| {
-                        for (name, r) in &self.summary {
-                            let stem = crate::app::worker::staged_stem(name);
-                            ui.label(format!("{name} -> {stem}.opt.epub"));
-                            if !r.success {
-                                ui.label(format!("failed: {}", r.error));
-                            } else {
-                                ui.label(r.summary());
-                            }
-                            ui.add_space(4.0);
-                        }
+                        // The grid id carries the opening frame: a grid's column
+                        // widths live in egui data and only grow, so a fresh id per
+                        // batch keeps the previous batch's long names from widening
+                        // this batch's columns.
+                        egui::Grid::new(("summary_table", self.summary_opened_frame))
+                            .num_columns(3)
+                            .max_col_width(200.0)
+                            .spacing(egui::vec2(12.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.strong("Name");
+                                ui.strong("Images");
+                                ui.strong("Size");
+                                ui.end_row();
+                                for (name, r) in &self.summary {
+                                    ui.label(summary_name(name));
+                                    if r.success {
+                                        ui.label(r.images_converted.to_string());
+                                        ui.label(size_cell(r));
+                                    } else {
+                                        ui.label("—");
+                                        ui.label(format!("failed: {}", r.error));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                         // The height the list used, not the height allocated to it.
                         ui.cursor().min.y - ui.max_rect().min.y
                     });
@@ -572,5 +590,28 @@ impl App {
         } else if matches!(out.action, ModalAction::Cancel) || out.close {
             self.new_folder_open = false;
         }
+    }
+}
+
+/// The summary table's name cell: the book's staged name without its format
+/// extension and without the converter's `.opt` marker — `A.epub`, `A.fb2`,
+/// and `A.opt.epub` all read `A`.
+fn summary_name(name: &str) -> String {
+    let stem = crate::app::worker::staged_stem(name);
+    match stem.strip_suffix(".opt") {
+        Some(s) => s.to_string(),
+        None => stem,
+    }
+}
+
+/// The summary table's size cell: the optimized size in KB and its share of
+/// the original file, e.g. `1171.9 KB (50.0%)`.
+fn size_cell(r: &crate::epub::BookReport) -> String {
+    let kb = r.optimized_size as f64 / 1024.0;
+    if r.original_size > 0 {
+        let pct = r.optimized_size as f64 / r.original_size as f64 * 100.0;
+        format!("{kb:.1} KB ({pct:.1}%)")
+    } else {
+        format!("{kb:.1} KB")
     }
 }

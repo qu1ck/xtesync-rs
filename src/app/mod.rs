@@ -141,6 +141,10 @@ pub struct App {
     pub staged: Vec<StagedFile>,
     /// Indexes into `staged` ticked for upload.
     pub selected_staged: Vec<usize>,
+    /// New staged names (`.opt.epub`) of the books whose conversion succeeded,
+    /// parked by `Ev::Converted`; the rescan it triggers delivers the fresh list,
+    /// and the next `Ev::Staged` ticks exactly these rows.
+    auto_select_staged: Option<Vec<String>>,
     /// Breadcrumb trail: the root is implicit; each entry is one opened feed.
     pub crumbs: Vec<Crumb>,
     /// 1-based page of the current feed, tracked from the next/prev clicks.
@@ -264,6 +268,7 @@ impl App {
             selected_books: Vec::new(),
             staged: Vec::new(),
             selected_staged: Vec::new(),
+            auto_select_staged: None,
             crumbs: Vec::new(),
             page: 1,
             next_page: None,
@@ -533,6 +538,17 @@ impl App {
                 // Indexes are positional against a sorted scan: a scan that shrank the
                 // dir drops ticks that no longer point at a file.
                 self.selected_staged.retain(|i| *i < n);
+                // A finished conversion parks the optimized books' new names; the
+                // fresh scan ticks exactly those rows, replacing any stale ticks.
+                if let Some(names) = self.auto_select_staged.take() {
+                    self.selected_staged = self
+                        .staged
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| names.contains(&f.name))
+                        .map(|(i, _)| i)
+                        .collect();
+                }
                 if msg.is_empty() {
                     self.status_line = format!("{n} staged");
                 } else {
@@ -549,6 +565,16 @@ impl App {
                 self.convert_active = false;
                 self.status_line = msg.clone();
                 self.busy = false;
+                // Tick the successfully converted books once the rescan delivers
+                // the fresh list: each optimized file replaced its original as
+                // `<stem>.opt.epub`.
+                self.auto_select_staged = Some(
+                    self.summary
+                        .iter()
+                        .filter(|(_, r)| r.success)
+                        .map(|(name, _)| format!("{}.opt.epub", worker::staged_stem(name)))
+                        .collect(),
+                );
                 // Staging changed: optimized files replaced the originals.
                 self.send(Cmd::RescanStaging);
             }

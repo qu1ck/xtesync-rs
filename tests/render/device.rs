@@ -42,9 +42,12 @@ fn staging_upload_button_sends_every_ticked_staged_file() {
     app.selected_staged = vec![0, 2];
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
-    // Both staging chevrons paint as `>>`; the rightmost one uploads staged files.
-    let rightmost = text_center_rightmost(&out, ">>").expect("right chevron painted");
-    click(&ctx, &mut app, rightmost);
+    // The staging panel's upload action takes the ticked staged files.
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "3. Upload").expect("upload button painted"),
+    );
     assert_eq!(
         recv_cmd(&mut rx),
         Cmd::UploadStaged(vec![0, 2], "/Books".to_string())

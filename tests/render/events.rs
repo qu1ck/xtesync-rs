@@ -157,3 +157,46 @@ fn an_idle_app_lets_the_frame_loop_sleep() {
     });
     assert!(!repaints, "an idle app must not request repaints");
 }
+
+#[test]
+fn a_finished_conversion_ticks_the_optimized_books() {
+    let mut app = app();
+    // A stale tick from before the batch.
+    app.selected_staged = vec![1];
+    app.apply_event(Ev::Converted {
+        reports: vec![
+            (
+                "Dune.epub".to_string(),
+                xtesync::epub::BookReport {
+                    success: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Neuromancer.epub".to_string(),
+                xtesync::epub::BookReport {
+                    error: "boom".to_string(),
+                    ..Default::default()
+                },
+            ),
+        ],
+        msg: "all books converted".to_string(),
+    });
+    // The rescan the Converted event triggers delivers the fresh list: the
+    // optimized file replaced its original, so only the success's row is
+    // ticked, replacing the stale tick.
+    app.apply_event(Ev::Staged {
+        files: vec![
+            StagedFile {
+                name: "Dune.opt.epub".to_string(),
+                size: 90_000,
+            },
+            StagedFile {
+                name: "Neuromancer.epub".to_string(),
+                size: 200_000,
+            },
+        ],
+        msg: String::new(),
+    });
+    assert_eq!(app.selected_staged, vec![0]);
+}

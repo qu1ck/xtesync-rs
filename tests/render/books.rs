@@ -87,8 +87,9 @@ fn three_panes_show_root_menu_books_and_device() {
     assert!(text.contains("Dune.epub"), "device file missing:\n{text}");
     assert!(text.contains("Search books"), "search box missing:\n{text}");
     for needle in [
-        ">>",
-        "Convert",
+        "1. Download",
+        "2. Convert",
+        "3. Upload",
         "Clear",
         "Select all",
         "Select none",

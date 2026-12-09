@@ -849,20 +849,8 @@ fn converted_event_opens_the_summary_modal() {
         success: true,
         images_converted: 4,
         images_total: 5,
-        formats: vec![
-            ("PNG->JPEG".to_string(), 2),
-            ("4-level grayscale".to_string(), 3),
-        ],
-        fonts_removed: 2,
-        css_rules_removed: 3,
-        whitespace_cleaned: 6,
-        attrs_stripped: 9,
-        text_fixes_total: 8,
-        text_summary: "8 quotes normalized".to_string(),
-        metadata_stripped: 7,
         original_size: 2_400_000,
         optimized_size: 1_200_000,
-        output_name: "The Sample Book".to_string(),
         ..Default::default()
     };
     app.apply_event(Ev::Converted {
@@ -875,20 +863,22 @@ fn converted_event_opens_the_summary_modal() {
     assert_eq!(rx.try_recv().expect("rescan"), Cmd::RescanStaging);
 
     let text = rendered_text_frames(&mut app, 2);
-    for needle in [
-        "Conversion summary",
-        "A.epub -> A.opt.epub",
-        "Converted 4/5 images (2 PNG->JPEG, 3 4-level grayscale)",
-        "Removed 2 embedded fonts",
-        "Stripped 3 unused CSS rules",
-        "Cleaned 6 empty elements",
-        "Stripped 9 unnecessary attributes",
-        "Text cleanup: 8 quotes normalized",
-        "Size: 2.3 MB -> 1.1 MB (50.0% reduction)",
-        "Close",
-    ] {
+    for needle in ["Conversion summary", "1171.9 KB (50.0%)", "Close"] {
         assert!(text.contains(needle), "summary missing {needle}:\n{text}");
     }
+    // Each table cell is its own galley, so the short cells match as whole
+    // lines; the detailed per-book report the modal used to show is gone.
+    let lines: Vec<&str> = text.lines().collect();
+    for cell in ["Name", "Images", "Size", "A", "4"] {
+        assert!(
+            lines.contains(&cell),
+            "summary table missing {cell}:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains("A.epub -> A.opt.epub"),
+        "the old name line is gone:\n{text}"
+    );
 
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 2);
@@ -940,7 +930,41 @@ fn summary_shows_a_failed_book_with_its_error() {
         text.contains("failed: This EPUB is DRM-protected."),
         "summary missing the failure:\n{text}"
     );
-    assert!(text.contains("Locked.epub"), "book name shown:\n{text}");
+    // The name cell reads the book without its extension; the failed row's
+    // images cell is the N/A dash.
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"Locked"), "book name shown:\n{text}");
+    assert!(lines.contains(&"—"), "N/A images dash shown:\n{text}");
+    assert!(
+        !text.contains("Locked.epub"),
+        "the extension is stripped:\n{text}"
+    );
+}
+
+#[test]
+fn summary_table_reads_names_without_extension_or_opt_marker() {
+    let mut app = app();
+    let report = xtesync::epub::BookReport {
+        success: true,
+        images_converted: 1,
+        original_size: 2_048_000,
+        optimized_size: 1_024_000,
+        ..Default::default()
+    };
+    // The queue never feeds `.opt.epub` names to the summary (already-optimized
+    // books are skipped), but the name cell's contract is the bare stem.
+    app.summary = vec![
+        ("A.opt.epub".to_string(), report.clone()),
+        ("B.fb2".to_string(), report),
+    ];
+    app.summary_open = true;
+    let text = rendered_text_frames(&mut app, 2);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"A"), "the .opt marker is stripped:\n{text}");
+    assert!(
+        lines.contains(&"B"),
+        "the .fb2 extension is stripped:\n{text}"
+    );
 }
 
 #[test]
@@ -1014,7 +1038,7 @@ fn convert_button_opens_the_progress_popup() {
     click(
         &ctx,
         &mut app,
-        text_center(&out, "Convert").expect("Convert button painted"),
+        text_center(&out, "2. Convert").expect("Convert button painted"),
     );
     assert_eq!(recv_cmd(&mut rx), Cmd::ConvertStaged);
     assert!(app.convert_active, "the popup opens on the Convert click");
@@ -1056,22 +1080,13 @@ fn transfer_buttons_open_the_progress_popup() {
     app.selected_books = vec![0, 1];
     app.selected_staged = vec![0];
     let out = render(&ctx, &mut app, 2);
-    // Both staging chevrons paint as `>>`: the leftmost downloads the feed's
-    // ticked books, the rightmost uploads the staged ones. Their galley
-    // centers, sorted left to right.
-    let chevron_centers = |out: &egui::FullOutput| -> Vec<egui::Pos2> {
-        let mut cs: Vec<(f32, egui::Pos2)> = text_rects_out(out)
-            .into_iter()
-            .filter(|(_, t, _)| t == ">>")
-            .map(|(r, _, _)| (r.min.x, r.center()))
-            .collect();
-        cs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        cs.into_iter().map(|(_, c)| c).collect()
-    };
-    let centers = chevron_centers(&out);
-    assert_eq!(centers.len(), 2, "both staging chevrons paint");
-
-    click(&ctx, &mut app, centers[0]);
+    // The staging panel's numbered actions: the download takes the feed's
+    // ticked books.
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "1. Download").expect("download button painted"),
+    );
     assert_eq!(recv_cmd(&mut rx), Cmd::DownloadSelected(vec![0, 1]));
     assert!(app.transfer_popup, "the popup opens on the download click");
     assert!(app.transfer_active);
@@ -1135,10 +1150,13 @@ fn transfer_buttons_open_the_progress_popup() {
     );
     assert!(!app.transfer_popup);
 
-    // The upload chevron opens the same popup with the upload title.
+    // The upload action opens the same popup with the upload title.
     let out = render(&ctx, &mut app, 2);
-    let centers = chevron_centers(&out);
-    click(&ctx, &mut app, centers[1]);
+    click(
+        &ctx,
+        &mut app,
+        text_center(&out, "3. Upload").expect("upload button painted"),
+    );
     assert_eq!(
         recv_cmd(&mut rx),
         Cmd::UploadStaged(vec![0], "/Books".to_string())
@@ -1164,23 +1182,14 @@ fn transfer_buttons_open_the_progress_popup() {
 fn summary_modal_clamps_to_the_window_so_close_stays_reachable() {
     let ctx = egui::Context::default();
     let mut app_a = app();
-    // A long batch: 30 books, each with a multi-line summary; the unclamped body
-    // would be far taller than the window.
-    app_a.summary = (1..=30)
+    // A long batch: 50 single-line table rows; the unclamped body would be
+    // taller than the window.
+    app_a.summary = (1..=50)
         .map(|i| {
             let report = xtesync::epub::BookReport {
                 success: true,
                 images_converted: i as usize,
                 images_total: i as usize + 1,
-                formats: vec![("PNG->JPEG".to_string(), i as usize)],
-                fonts_removed: 2,
-                css_rules_removed: 3,
-                whitespace_cleaned: 6,
-                attrs_stripped: 9,
-                text_fixes_total: 8,
-                text_summary: "8 extra spaces, 64 quotes normalized".to_string(),
-                metadata_stripped: 7,
-                toc_status: "TOC is valid".to_string(),
                 original_size: 4_000_000,
                 optimized_size: 1_200_000,
                 ..Default::default()
@@ -1200,7 +1209,7 @@ fn summary_modal_clamps_to_the_window_so_close_stays_reachable() {
     );
     assert!(
         card >= client.height() - 20.0,
-        "a 30-book list should use the whole client height: card {card}, client {}",
+        "a 50-book list should use the whole client height: card {card}, client {}",
         client.height()
     );
     let close = text_pos(&out, "Close").expect("Close button painted");
@@ -1209,11 +1218,14 @@ fn summary_modal_clamps_to_the_window_so_close_stays_reachable() {
         "Close must stay inside the window: y {}",
         close.0.y
     );
-    // The visible head of the list is painted, the far end scrolls.
+    // The visible head of the list is painted, the far end scrolls. Each name
+    // cell is its own galley, so the head check matches the whole line ("B1" is
+    // a prefix of B10…B19).
     let text = painted_text(&out);
-    assert!(text.contains("B1.epub"), "the first book is visible");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"B1"), "the first book is visible");
     assert!(
-        !text.contains("B30.epub"),
+        !lines.contains(&"B50"),
         "the tail of the batch stays below the scroll"
     );
 }

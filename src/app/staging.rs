@@ -1,5 +1,5 @@
-//! The staging panel: feed -> staging -> device chevrons, the staged list, and the
-//! clearing/ticking row.
+//! The staging panel: the numbered feed -> staging -> device actions, the staged
+//! list, and the clearing/ticking row.
 
 use armas::ext::ArmasContextExt;
 use egui::Ui;
@@ -9,8 +9,12 @@ use crate::ui::{self, small_button, small_secondary};
 
 impl App {
     pub(crate) fn render_staging(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            if small_button(ui, ">>") {
+        // Wrapped, not `horizontal`: the three labelled actions are wider than the
+        // panel's minimum, and an overflowing row would widen the resizable panel
+        // (egui stores the content rect back into the panel state), squeezing the
+        // book list. Wrapped, the buttons fold onto a second line instead.
+        ui.horizontal_wrapped(|ui| {
+            if small_button(ui, "1. Download") {
                 let n = self.selected_books.len();
                 self.send(Cmd::DownloadSelected(self.selected_books.clone()));
                 // The progress popup opens with the batch; an empty selection
@@ -19,14 +23,14 @@ impl App {
                     self.open_transfer(TransferKind::Download);
                 }
             }
-            if small_button(ui, "Convert") {
+            if small_button(ui, "2. Convert") {
                 self.send(Cmd::ConvertStaged);
                 self.convert_active = true;
                 self.convert_text = "starting conversion".to_string();
                 self.convert_fraction = 0.0;
                 self.convert_opened = self.frame;
             }
-            if small_button(ui, ">>") {
+            if small_button(ui, "3. Upload") {
                 let n = self.selected_staged.len();
                 self.send(Cmd::UploadStaged(
                     self.selected_staged.clone(),
