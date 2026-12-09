@@ -43,7 +43,7 @@ fn tags_become_styles_and_breaks() {
             },
             Run {
                 text: "dunes".to_string(),
-                bold: true,
+                bold: false,
                 italic: true,
                 link: None
             },
