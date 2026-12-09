@@ -505,8 +505,7 @@ fn row_width_matches_what_armas_paints() {
 
 /// The go-to field's background rect: the only filled 36 px-tall rect in the
 /// paging row's band (armas' ghost page buttons paint nothing while idle, the
-/// outlined current page only strokes, and the search field and top bar sit on
-/// other rows).
+/// outlined current page only strokes, and the search field sits on another row).
 fn goto_field_rect(out: &egui::FullOutput, row_cy: f32) -> Option<egui::Rect> {
     out.shapes.iter().find_map(|clipped| {
         if let egui::epaint::Shape::Rect(r) = &clipped.shape

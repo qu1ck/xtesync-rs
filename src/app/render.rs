@@ -1,4 +1,4 @@
-//! The root render: the theme and visuals, the top bar and status bar, the two
+//! The root render: the theme and visuals, the status bar, the two
 //! resizable side panels with their separator bookkeeping, the central book
 //! list, and the modals on top.
 
@@ -6,8 +6,7 @@ use armas::prelude::*;
 use egui::{Context, SidePanel};
 
 use crate::app::{
-    App, MAX_DEVICE_WIDTH, MIN_BOOKS_WIDTH, MIN_DEVICE_WIDTH, MIN_STAGING_WIDTH, SettingsTab,
-    armas_theme,
+    App, MAX_DEVICE_WIDTH, MIN_BOOKS_WIDTH, MIN_DEVICE_WIDTH, MIN_STAGING_WIDTH, armas_theme,
 };
 
 impl App {
@@ -30,24 +29,6 @@ impl App {
             ctx.set_armas_theme(armas_theme(false));
             ctx.set_visuals(egui::Visuals::light());
         }
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("xtesync");
-                ui.add_space(16.0);
-                if Button::new("Settings")
-                    .size(ButtonSize::Small)
-                    .show(ui)
-                    .clicked()
-                {
-                    self.settings_draft = self.cfg.clone();
-                    self.settings_server = 0;
-                    self.cover_size_text = self.cfg.cover_size().to_string();
-                    self.settings_open = true;
-                    self.settings_tab = SettingsTab::General;
-                    self.settings_opened_frame = self.frame;
-                }
-            });
-        });
         // The status bar is one row: the pane's status text with the last request on the
         // left, the device on the right. Declared before the side panels so it spans the
         // whole window width.

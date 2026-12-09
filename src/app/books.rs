@@ -32,6 +32,11 @@ impl App {
         // chevron before every item after the first, so the chevron after Root comes from
         // here. Clicking a crumb truncates the trail back to it.
         ui.horizontal(|ui| {
+            // The settings gear rides at the left end of the trail row: the window's
+            // top bar is gone, so the button that used to sit there lives here.
+            if ui::gear_button(ui) {
+                self.open_settings();
+            }
             let servers = self.cfg.servers.clone();
             let active = self.active_server;
             if let Some(i) = crate::ui::server_menu(ui, &servers, active) {

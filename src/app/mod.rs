@@ -171,6 +171,19 @@ impl App {
         self.transfer_opened = self.frame;
     }
 
+    /// The gear button opens the Settings modal: the draft starts as a copy of the
+    /// live config, the server list selects its first entry, the cover-size field is
+    /// seeded from the config, and the General tab is shown. The opening frame arms
+    /// the backdrop/Escape filter so the opening click does not immediately close it.
+    pub fn open_settings(&mut self) {
+        self.settings_draft = self.cfg.clone();
+        self.settings_server = 0;
+        self.cover_size_text = self.cfg.cover_size().to_string();
+        self.settings_open = true;
+        self.settings_tab = SettingsTab::General;
+        self.settings_opened_frame = self.frame;
+    }
+
     /// A top-level action (nav link, shelf, search) starts a fresh trail: the incoming
     /// feed becomes the tip, so the trail never keeps feeds from an unrelated branch.
     pub fn restart_trail(&mut self) {

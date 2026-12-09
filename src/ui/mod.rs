@@ -8,7 +8,7 @@ pub mod progress;
 pub mod selection;
 pub mod text_field;
 
-pub use buttons::{small_button, small_secondary};
+pub use buttons::{gear_button, small_button, small_secondary};
 pub use modal::{ModalAction, ModalOutcome, ModalSpec, modal};
 pub use nav_menu::{nav_menu, server_menu};
 pub use progress::{PROGRESS_LINES, progress_body, progress_line};

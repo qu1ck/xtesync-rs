@@ -190,9 +190,9 @@ fn a_split_press_and_release_outside_the_modal_closes_it() {
     real_click(
         &ctx,
         &mut app,
-        text_center(&out, "Settings").expect("top bar Settings painted"),
+        gear_rect(&out).expect("gear button painted").center(),
     );
-    assert!(app.settings_open, "the top bar button opens the modal");
+    assert!(app.settings_open, "the gear button opens the modal");
     // Settle the content-sized card, so the outside point is measured against it.
     let out = render(&ctx, &mut app, 4);
     let card = card_rect(&out);
@@ -217,7 +217,7 @@ fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
     real_click(
         &ctx,
         &mut app,
-        text_center(&out, "Settings").expect("top bar Settings painted"),
+        gear_rect(&out).expect("gear button painted").center(),
     );
     assert!(app.settings_open, "the modal opened");
     let out = render(&ctx, &mut app, 4);
@@ -229,12 +229,12 @@ fn reopening_after_a_backdrop_close_keeps_the_card_clickable() {
     );
     assert!(!app.settings_open, "the outside click closed the modal");
 
-    // The top bar button still works, and the reopened card takes clicks.
+    // The gear button still works, and the reopened card takes clicks.
     let out = render(&ctx, &mut app, 2);
     real_click(
         &ctx,
         &mut app,
-        text_center(&out, "Settings").expect("top bar Settings painted again"),
+        gear_rect(&out).expect("gear button painted again").center(),
     );
     assert!(app.settings_open, "the modal reopened");
     app.settings_draft.servers = vec![ServerConfig::default()];
@@ -440,10 +440,25 @@ fn settings_button_opens_the_modal_and_it_stays_open() {
     let mut app = app();
     let ctx = egui::Context::default();
     let out = render(&ctx, &mut app, 1);
+    // The cog must read at the requested 16-20 px, not the font-glyph sliver it
+    // replaced.
+    let gear = gear_rect(&out).expect("the gear is painted");
+    assert!(
+        (16.0..=21.0).contains(&gear.width()) && (16.0..=21.0).contains(&gear.height()),
+        "the gear is {:.1}x{:.1} px",
+        gear.width(),
+        gear.height()
+    );
+    // The gear rides at the left end of the trail row, flush with the books
+    // pane's content edge.
+    assert!(
+        gear.left() < 20.0,
+        "the gear is at the row's left end: {gear:?}"
+    );
     click(
         &ctx,
         &mut app,
-        text_center(&out, "Settings").expect("Settings button painted"),
+        gear_rect(&out).expect("gear button painted").center(),
     );
     render(&ctx, &mut app, 2);
     assert!(
@@ -735,13 +750,13 @@ fn conversion_checkboxes_sit_in_two_columns() {
 fn opening_settings_resets_to_the_general_tab() {
     let ctx = egui::Context::default();
     let mut app = app();
-    // The Settings button copies `cfg` into the draft, so the server must be configured.
+    // The gear button copies `cfg` into the draft, so the server must be configured.
     app.cfg.servers = vec![ServerConfig::default()];
     let out = render(&ctx, &mut app, 1);
     click(
         &ctx,
         &mut app,
-        text_center(&out, "Settings").expect("Settings button painted"),
+        gear_rect(&out).expect("gear button painted").center(),
     );
     let out = render(&ctx, &mut app, 2);
     click(
@@ -756,7 +771,7 @@ fn opening_settings_resets_to_the_general_tab() {
     click(
         &ctx,
         &mut app,
-        text_center(&out, "Settings").expect("Settings button painted"),
+        gear_rect(&out).expect("gear button painted").center(),
     );
     let out = render(&ctx, &mut app, 2);
     assert_eq!(
@@ -1312,8 +1327,8 @@ fn open_close_cycles_keep_the_form_alive() {
     let ctx = egui::Context::default();
     let client = ctx.input(|i| i.content_rect().height());
     let mut app = app();
-    // The Settings button copies `cfg` into the draft every cycle, so the server
-    // lives in `cfg`. The name keeps the books-pane trigger label off the needle.
+    // The gear button copies `cfg` into the draft every cycle, so the server lives
+    // in `cfg`.
     app.cfg.servers = vec![ServerConfig {
         name: "Cfg".to_string(),
         base_url: String::new(),
@@ -1325,7 +1340,7 @@ fn open_close_cycles_keep_the_form_alive() {
         click(
             &ctx,
             &mut app,
-            text_center(&out, "Settings").expect("Settings button painted"),
+            gear_rect(&out).expect("gear button painted").center(),
         );
         let out = render(&ctx, &mut app, 4);
         assert!(app.settings_open, "cycle {i}: the modal opened");

@@ -140,6 +140,27 @@ pub fn text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
     })
 }
 
+/// The bounding rect of the settings gear. The cog is the app's only painted
+/// `Mesh` with the tooth geometry's vertex count (24 outline + 24 hole points);
+/// imagery such as cover thumbnails paints quads.
+pub fn gear_rect(out: &egui::FullOutput) -> Option<egui::Rect> {
+    out.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Mesh(mesh) = &clipped.shape
+            && mesh.vertices.len() == 48
+        {
+            let mut min = mesh.vertices[0].pos;
+            let mut max = min;
+            for vertex in &mesh.vertices[1..] {
+                min = min.min(vertex.pos);
+                max = max.max(vertex.pos);
+            }
+            Some(egui::Rect::from_two_pos(min, max))
+        } else {
+            None
+        }
+    })
+}
+
 pub fn text_center_lowest(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
     out.shapes
         .iter()
@@ -256,9 +277,9 @@ pub fn text_rects_out(out: &egui::FullOutput) -> Vec<(egui::Rect, String, usize)
 /// The height of a modal card in a rendered frame, measured from its title label to the
 /// bottom of the footer button row, plus the 24 px padding arma paints on each side. The
 /// card's rounded frame is not a painted shape the harness can single out, so the card is
-/// bracketed by the texts that open and close it. When a label appears twice on screen
-/// (the top bar's `Settings`), the occurrence nearest the footer is the modal's. The card
-/// grows toward its height budget frame by frame, so render enough frames to settle it.
+/// bracketed by the texts that open and close it. When a label appears twice on screen,
+/// the occurrence nearest the footer is the modal's. The card grows toward its height
+/// budget frame by frame, so render enough frames to settle it.
 pub fn card_height(out: &egui::FullOutput, title: &str, footer: &str) -> f32 {
     let button = text_pos(out, footer).unwrap_or_else(|| panic!("footer button {footer} painted"));
     let footer_center = button.0.y + button.1.y / 2.0;
