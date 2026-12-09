@@ -1,0 +1,168 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  # Smaller distributable binaries; CI-only, does not touch the repo profile.
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            platform: linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            platform: macos-x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform: macos-aarch64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform: windows-x86_64
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            platform: windows-aarch64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # both mac legs run on arm64 hosts; the x86_64 target is
+          # cross-compiled from there (no-op on legs where it is the host)
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # matrix legs share runner.os pairs; keep one cache per target
+          key: ${{ matrix.target }}
+
+      - name: Extract version
+        shell: bash
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin xtesync --bin xteconvert
+
+      - name: Package (linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          archive="xtesync-${VERSION}-${{ matrix.platform }}.tar.gz"
+          tar -czf "$archive" -C "target/${{ matrix.target }}/release" xtesync xteconvert
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Package (windows)
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: |
+          $archive = "xtesync-$env:VERSION-${{ matrix.platform }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/xtesync.exe", "target/${{ matrix.target }}/release/xteconvert.exe" -DestinationPath $archive
+          "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Set up self-signed code-signing identity
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          openssl req -newkey rsa:2048 -nodes -keyout sign.key -x509 -days 3650 -subj "/CN=xtesync" -out sign.crt
+          openssl pkcs12 -export -out sign.p12 -inkey sign.key -in sign.crt -passout pass:
+          security create-keychain -p "" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "" build.keychain
+          security import sign.p12 -k build.keychain -T /usr/bin/codesign -P ""
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" build.keychain
+          identity=$(security find-identity -v build.keychain | grep -o '"[^"]*"' | head -n1 | tr -d '"')
+          echo "IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Bundle, sign and zip (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          app="dist/Xtesync.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp "target/${{ matrix.target }}/release/xtesync" "$app/Contents/MacOS/xtesync"
+          cp "target/${{ matrix.target }}/release/xteconvert" dist/xteconvert
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>xtesync</string>
+            <key>CFBundleDisplayName</key>
+            <string>xtesync</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.xtesync.app</string>
+            <key>CFBundleExecutable</key>
+            <string>xtesync</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          printf 'APPL????' > "$app/Contents/PkgInfo"
+          codesign --force --sign "$IDENTITY" --keychain build.keychain "$app"
+          codesign --verify --strict --verbose=1 "$app"
+          codesign --force --sign "$IDENTITY" --keychain build.keychain dist/xteconvert
+          archive="xtesync-${VERSION}-${{ matrix.platform }}.zip"
+          (cd dist && zip -qry "../$archive" Xtesync.app xteconvert)
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xtesync-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          # make the pushed tag resolvable locally so gh targets its exact commit
+          git fetch origin "refs/tags/${tag}:refs/tags/${tag}"
+          gh release create "$tag" dist/* --draft --generate-notes
