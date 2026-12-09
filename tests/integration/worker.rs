@@ -166,6 +166,56 @@ async fn status_success_queues_a_folder_listing() {
     }
 }
 
+/// The staging scan must not wait for discovery: `RefreshDevice` runs as a job, so
+/// the scan answers while the UDP timeout is still burning, and a device command
+/// issued in the same window waits for the job's client instead of reporting
+/// "no device resolved".
+#[tokio::test]
+async fn the_staging_scan_answers_while_discovery_is_still_running() {
+    let (cfg, targets, tmp) = fixtures().await;
+    std::fs::write(tmp.path().join("Books/One.epub"), b"PKone").expect("One.epub");
+    let staging = cfg.staging_dir();
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("A.epub"), b"PKa").expect("A.epub");
+    let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+    let (tx_ev, mut rx_ev) = mpsc::channel(8);
+    let _app = app_with_drained_commands(&tx_cmd, &mut rx_cmd, &cfg).await;
+    tokio::spawn(worker(cfg, targets, rx_cmd, tx_ev, tx_cmd.clone()));
+
+    tx_cmd.send(Cmd::RefreshDevice).expect("send");
+    tx_cmd.send(Cmd::RescanStaging).expect("send");
+    // The fixtures' discovery target is a dead port, so the job burns the full
+    // timeout before falling back to the manual host: the scan answers first,
+    // the status only after the timeout.
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::Staged { files, .. } => {
+            assert_eq!(
+                files.len(),
+                1,
+                "the scan answers during discovery: {files:?}"
+            );
+        }
+        other => panic!("expected the staging scan first, got {other:?}"),
+    }
+
+    // A device command issued while the job is still running waits for it: the
+    // listing arrives after the status, on the client the job resolved.
+    tx_cmd
+        .send(Cmd::DeviceList("/Books".to_string()))
+        .expect("send");
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceStatus(s) => assert_eq!(s.device, "X4", "the job answers after the timeout"),
+        other => panic!("expected DeviceStatus after the scan, got {other:?}"),
+    }
+    match recv_non_cover(&mut rx_ev).await {
+        Ev::DeviceFiles { path, files } => {
+            assert_eq!(path, "/Books");
+            assert_eq!(files.len(), 1);
+        }
+        other => panic!("expected DeviceFiles, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn upload_requires_the_book_to_be_downloaded_first() {
     let (cfg, targets, _tmp) = fixtures().await;

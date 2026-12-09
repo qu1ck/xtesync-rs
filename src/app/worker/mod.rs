@@ -1,8 +1,8 @@
 //! The command worker: one command at a time against the OPDS server, the Crosspoint
 //! device, and the staging dir, answering each with the event the UI applies.
 //!
-//! The loop and the cover jobs live here; the command dispatch in `run`, the
-//! conversion batch in `convert`, the staging scans and the device-listing refetch
+//! The loop and the cover and discovery jobs live here; the command dispatch in `run`,
+//! the conversion batch in `convert`, the staging scans and the device-listing refetch
 //! in `staging`, and the event and message builders in `messages`.
 
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use crate::app::messages::{Cmd, Ev, StagedFile};
 use crate::config::Config;
 use crate::device::{DeviceClient, FileEntry};
+use crate::discovery::resolve_device;
 use crate::opds::{Entry, OpdsClient};
 
 mod convert;
@@ -24,6 +25,10 @@ mod staging;
 
 use self::run::run;
 pub(crate) use self::staging::staged_stem;
+
+/// How long discovery waits for a device to answer UDP `hello` before falling
+/// back to `device.manual_host`.
+const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Worker state: the lists the UI is showing, so index commands resolve.
 #[derive(Default)]
@@ -36,6 +41,11 @@ pub struct WorkerState {
     /// Cached device folder listings (path -> children) for the tree.
     listings: HashMap<String, Vec<FileEntry>>,
     client: Option<DeviceClient>,
+    /// The in-flight (or finished but unapplied) discovery job's handle. A device
+    /// command takes it and awaits it when one is present, so it always runs
+    /// against the client the job resolved rather than reporting "no device
+    /// resolved" while the UDP timeout is still burning.
+    discovery: Option<JoinHandle<Option<DeviceClient>>>,
     /// The staged `.epub` names left in the running conversion, in staged order,
     /// the index in flight, the reports done so far, and the cancel request.
     /// `ConvertStaged` fills the queue and converts one book per command turn;
@@ -54,6 +64,20 @@ pub(super) struct RunCtx<'a> {
     rx: &'a mut mpsc::UnboundedReceiver<Cmd>,
     tx: &'a mpsc::Sender<Ev>,
     cmd_tx: &'a mpsc::UnboundedSender<Cmd>,
+}
+
+/// The commands that act against the device: they run on the client the discovery
+/// job resolves, so one that arrives while a job is in flight waits for the
+/// handle instead of reporting "no device resolved".
+fn needs_device(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::DeviceList(_)
+            | Cmd::DeviceDownload(_)
+            | Cmd::DeviceDelete(_)
+            | Cmd::DeviceMkdir(..)
+            | Cmd::UploadStaged(..)
+    )
 }
 
 /// Runs the command worker: OPDS + device clients against the configured servers.
@@ -119,12 +143,33 @@ pub async fn worker(
                 }
                 jobs.retain(|u, _| urls.contains(u));
             }
+            Cmd::RefreshDevice => {
+                // Discovery is a job, not a command turn: the UDP timeout burns
+                // on the pool while the loop keeps answering staging and OPDS
+                // commands. The job reports its own events; the resolved client
+                // rides back on the handle for the device commands that need it.
+                let handle =
+                    tokio::spawn(discovery_job(cfg.clone(), targets.clone(), ctx.tx.clone()));
+                state.discovery = Some(handle);
+            }
             cmd => {
-                let started = std::time::Instant::now();
-                let (ev, rec) = run(
-                    &mut cfg, &targets, &mut opds, &mut state, &mut ctx, cmd, started,
-                )
-                .await;
+                // A device command acts against the client the discovery job
+                // resolves: when a job is in flight — or finished without a
+                // device command having picked it up — the command takes the
+                // handle and waits for it, the wait the sequential loop used to
+                // impose on every command.
+                let mut started = std::time::Instant::now();
+                if needs_device(&cmd)
+                    && let Some(handle) = state.discovery.take()
+                {
+                    if let Ok(client) = handle.await {
+                        state.client = client;
+                    }
+                    // The job's own requests predate this command's work, so the
+                    // record the command reports starts after the wait.
+                    started = std::time::Instant::now();
+                }
+                let (ev, rec) = run(&mut cfg, &mut opds, &mut state, &mut ctx, cmd, started).await;
                 if let Some(r) = rec
                     && tx
                         .send(Ev::Http {
@@ -174,4 +219,56 @@ async fn cover_event(client: OpdsClient, url: String, size: u32) -> Vec<Ev> {
     }
     out.push(ev);
     out
+}
+
+/// One discovery job: resolve the device, probe its status, and report both straight
+/// to the UI — the events leave from here, not from the command loop, so a slow UDP
+/// timeout never holds the loop up. The resolved client rides back on the join
+/// handle; the device commands pick it up from there.
+async fn discovery_job(
+    cfg: Config,
+    targets: Vec<SocketAddr>,
+    tx: mpsc::Sender<Ev>,
+) -> Option<DeviceClient> {
+    let started = std::time::Instant::now();
+    let resolved = match resolve_device(&cfg, &targets, DISCOVERY_TIMEOUT).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Ev::Error(e.to_string())).await;
+            return None;
+        }
+    };
+    // The device web server answers on the HTTP port: 80 for a real device,
+    // the port a mock reply reports after MOCK_MARKER. The websocket port in
+    // the reply is never part of the base.
+    let base = format!("{}:{}", resolved.host, resolved.http_port);
+    let client = match DeviceClient::new(&base) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(Ev::Error(e.to_string())).await;
+            return None;
+        }
+    };
+    match client.status().await {
+        Ok(s) => {
+            // The status request is this job's record, reported ahead of the
+            // event it answers, the way the command loop reports every command.
+            if let Some(r) = client.last().filter(|r| r.at > started) {
+                let _ = tx
+                    .send(Ev::Http {
+                        url: r.url,
+                        method: r.method,
+                        status: r.status,
+                    })
+                    .await;
+            }
+            let _ = tx.send(Ev::DeviceStatus(s)).await;
+        }
+        Err(e) => {
+            let _ = tx
+                .send(Ev::Error(format!("{base} status failed: {e}")))
+                .await;
+        }
+    }
+    Some(client)
 }

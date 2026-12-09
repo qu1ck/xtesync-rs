@@ -1,16 +1,14 @@
-//! The command dispatch: one `match` over every command that is not a cover job,
+//! The command dispatch: one `match` over every command that is not a cover or discovery job,
 //! answering with the event the UI applies plus the freshest HTTP record of the
 //! command.
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
 use crate::app::messages::{Cmd, Ev};
 use crate::app::paths::parent_of;
 use crate::config::Config;
-use crate::device::{DeviceClient, sanitize_device_name, unique_device_name};
-use crate::discovery::resolve_device;
+use crate::device::{sanitize_device_name, unique_device_name};
 use crate::http::LastRequest;
 use crate::opds::OpdsClient;
 
@@ -50,7 +48,6 @@ async fn drain_for_cancel<T>(
 
 pub(super) async fn run(
     cfg: &mut Config,
-    targets: &[SocketAddr],
     opds: &mut Option<OpdsClient>,
     state: &mut WorkerState,
     ctx: &mut RunCtx<'_>,
@@ -76,9 +73,10 @@ pub(super) async fn run(
         };
     }
     let ev = match cmd {
-        // Cover jobs never reach `run`; the worker loop dispatches them to the pool.
-        Cmd::FetchCover { .. } | Cmd::CoversWanted(_) => {
-            Ev::Warn("cover jobs are dispatched by the worker loop".to_string())
+        // Cover and discovery jobs never reach `run`; the worker loop dispatches
+        // them to the pool.
+        Cmd::FetchCover { .. } | Cmd::CoversWanted(_) | Cmd::RefreshDevice => {
+            Ev::Warn("cover and discovery jobs are dispatched by the worker loop".to_string())
         }
         Cmd::LoadRoot => {
             let opds = opds_client!();
@@ -369,27 +367,6 @@ pub(super) async fn run(
                     Ev::Uploaded { dest, files, msg }
                 }
                 Err(e) => Ev::Warn(format!("{msg}; listing {dest} failed: {e}")),
-            }
-        }
-        Cmd::RefreshDevice => {
-            match resolve_device(cfg, targets, std::time::Duration::from_millis(1500)).await {
-                Ok(r) => {
-                    // The device web server answers on the HTTP port: 80 for a real device,
-                    // the port a mock reply reports after MOCK_MARKER. The websocket port in
-                    // the reply is never part of the base.
-                    let base = format!("{}:{}", r.host, r.http_port);
-                    match DeviceClient::new(&base) {
-                        Ok(client) => {
-                            state.client = Some(client);
-                            match state.client.as_ref().unwrap().status().await {
-                                Ok(s) => Ev::DeviceStatus(s),
-                                Err(e) => Ev::Error(format!("{base} status failed: {e}")),
-                            }
-                        }
-                        Err(e) => Ev::Error(e.to_string()),
-                    }
-                }
-                Err(e) => Ev::Error(e.to_string()),
             }
         }
         Cmd::DeviceList(path) => {
