@@ -20,6 +20,15 @@ pub fn progress_line(ui: &mut egui::Ui, text: &str) {
     }
 }
 
+/// The progress-popup body shared by the convert and transfer dialogs: the clamped
+/// per-book status line, a 6 px gap, then a determinate bar labelled with the
+/// whole-percent of `fraction`.
+pub fn progress_body(ui: &mut egui::Ui, text: &str, fraction: f32) {
+    progress_line(ui, text);
+    ui.add_space(6.0);
+    ui.add(egui::ProgressBar::new(fraction).text(format!("{:.0}%", fraction * 100.0)));
+}
+
 /// The height of one row of the ui's body text, the row height the wrapping label
 /// lays out at.
 fn row_height(ui: &egui::Ui) -> f32 {

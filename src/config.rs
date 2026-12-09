@@ -313,7 +313,7 @@ mod tests {
     use super::*;
 
     /// Unit tests that set `$XTESYNC_CONFIG` share this lock; mirrors the `CFG_ENV`
-    /// mutex in `tests/render/common.rs`.
+    /// mutex in `tests/integration/render/common.rs`.
     static CFG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]

@@ -61,8 +61,8 @@ pipeline on real books without the GUI.
 
 ## UI verification without a window
 
-`tests/render/` (one integration target, `main.rs` + one module per area, shared
-harness in `tests/render/common.rs`) drives the real `App::render` through
+`tests/integration/render/` (one integration target, `main.rs` + one module per area, shared
+harness in `tests/integration/render/common.rs`) drives the real `App::render` through
 `egui::Context::run` with `RawInput` events (pointer moves, button presses, key
 presses). Panel drags, modal clicks, and the exit hook (`eframe::App::on_exit`) are all
 exercised there, so most UI behaviour is verified by `cargo test` with no display.
@@ -75,6 +75,6 @@ set `$XTESYNC_CONFIG`.
 cargo fmt && cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
-The fidelity test against the real OPDS server (`tests/fidelity.rs`) is `#[ignore]`d;
+The fidelity test against the real OPDS server (`tests/integration/fidelity.rs`) is `#[ignore]`d;
 run it with `cargo test -- --ignored` when the server and credentials in the config
 file are available.

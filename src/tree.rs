@@ -8,7 +8,7 @@
 
 use armas::Theme;
 use armas::ext::ArmasContextExt;
-use egui::{Align2, FontId, Pos2, Response, Sense, Stroke, Ui, Vec2};
+use egui::{Pos2, Response, Sense, Stroke, Ui, Vec2};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -393,22 +393,8 @@ impl TreeView {
             let item_width =
                 (params.width - indent - ITEM_PADDING_X - BOX_SIZE - BOX_GAP).max(40.0);
             let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(item_width, self.item_height), Sense::click());
-            let hovered = response.hovered();
-            crate::ui::paint_row(ui, rect, params.theme, is_selected, hovered);
-
-            let text_color = params.theme.foreground();
-
-            // Inset by the shared padding so the name clears the selection frame, ticked
-            // or not; the row band's height leaves the same gap above and below.
-            let x = rect.left() + f32::from(crate::ui::ROW_PADDING);
-            ui.painter().text(
-                Pos2::new(x, rect.center().y),
-                Align2::LEFT_CENTER,
-                &params.item.name,
-                FontId::proportional(13.0),
-                text_color,
-            );
+                crate::ui::row_strip(ui, item_width, self.item_height, params.theme, is_selected);
+            crate::ui::row_label(ui, rect, &params.item.name, params.theme.foreground());
 
             if response.clicked() {
                 self.selected = Some(params.item.path.clone());

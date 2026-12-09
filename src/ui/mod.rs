@@ -11,9 +11,10 @@ pub mod text_field;
 pub use buttons::{small_button, small_secondary};
 pub use modal::{ModalAction, ModalOutcome, ModalSpec, modal};
 pub use nav_menu::{nav_menu, server_menu};
-pub use progress::{PROGRESS_LINES, progress_line};
+pub use progress::{PROGRESS_LINES, progress_body, progress_line};
 pub use selection::{
-    ROW_HEIGHT, ROW_PADDING, ROW_RADIUS, paint_row, row_fill, row_stroke, selection_blue,
+    ROW_HEIGHT, ROW_PADDING, ROW_RADIUS, paint_row, row_fill, row_label, row_strip, row_stroke,
+    selection_blue,
 };
 pub use text_field::TextField;
 
@@ -35,4 +36,10 @@ pub fn fill_list<R>(
         .auto_shrink([false, false])
         .show(ui, add)
         .inner
+}
+
+/// True when a single-line field just lost focus with Enter pressed — the confirm
+/// gesture for the search box, the go-to-page field, and the new-folder prompt.
+pub fn enter_confirmed(ui: &egui::Ui, field: &egui::Response) -> bool {
+    field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }

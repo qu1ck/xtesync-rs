@@ -4,7 +4,7 @@
 use armas::prelude::*;
 use egui::Ui;
 
-use crate::app::paging::page_link;
+use crate::app::paging::{page_link, row_width};
 use crate::app::{App, Cmd};
 use crate::ui;
 
@@ -102,9 +102,7 @@ impl App {
             // Enter in the field runs the same search as the Go button: the
             // single-line `TextEdit` surrenders focus on Enter, and egui does not
             // consume the key, so the press shows up on the response.
-            if ui::small_button(ui, "Go")
-                || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            {
+            if ui::small_button(ui, "Go") || ui::enter_confirmed(ui, &field) {
                 self.restart_trail();
                 self.send(Cmd::Search(self.query.clone()));
             }
@@ -134,20 +132,23 @@ impl App {
             // feed URL the trail shows.
             //
             // The sibling window widens with the pane, up to four pages per side.
-            // armas' geometry (armas-basic's pagination.rs): 36 px slots with 4 px
-            // gaps, and Previous/Next buttons sized from an 8 px-per-char text
-            // approximation (104 px and 72 px), so a row with `s` siblings per side
-            // paints 2s+5 slots and measures 380 + 80·s px. The go-to field takes
-            // what is left of its preferred width after the numbers.
+            // The row is measured with `row_width` — armas sizes page buttons from
+            // their label's galley, so a row of three-digit pages is far wider than
+            // the flat 36 px-per-slot estimate used before, and that estimate used
+            // to push the row past the pane and clip the go-to field. The window
+            // widens only while the field keeps at least its minimum width; the
+            // field then takes what is left of its preferred width after the
+            // numbers.
             const GOTO_WIDTH: f32 = 110.0;
             const GOTO_MIN_WIDTH: f32 = 72.0;
             let spacing = ui.spacing().item_spacing.x;
             let avail = ui.available_width();
+            let page = self.page;
             let siblings = (1..=4)
                 .rev()
-                .find(|&s| 380.0 + 80.0 * s as f32 + GOTO_WIDTH + spacing <= avail)
+                .find(|&s| row_width(ui, page, total_pages, s) + GOTO_MIN_WIDTH + spacing <= avail)
                 .unwrap_or(1);
-            let pages_width = 380.0 + 80.0 * siblings as f32;
+            let pages_width = row_width(ui, page, total_pages, siblings);
             let goto_width = (avail - pages_width - spacing).clamp(GOTO_MIN_WIDTH, GOTO_WIDTH);
 
             ui.horizontal(|ui| {
@@ -163,8 +164,7 @@ impl App {
                 // Enter in the field jumps to the typed page: the single-line
                 // `TextEdit` surrenders focus on Enter, and egui does not consume
                 // the key, so the press shows up on the response (as in search).
-                if field.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                if ui::enter_confirmed(ui, &field)
                     && let Ok(page) = self.goto_page.trim().parse::<usize>()
                     && (1..=total_pages).contains(&page)
                 {

@@ -55,3 +55,31 @@ path = "src/bin/mock_device.rs"
 [[bin]]
 name = "xteconvert"
 path = "src/bin/xteconvert.rs"
+
+[[test]]
+name = "device"
+path = "tests/integration/device.rs"
+
+[[test]]
+name = "opds"
+path = "tests/integration/opds.rs"
+
+[[test]]
+name = "discovery"
+path = "tests/integration/discovery.rs"
+
+[[test]]
+name = "fidelity"
+path = "tests/integration/fidelity.rs"
+
+[[test]]
+name = "gui_flow"
+path = "tests/integration/gui_flow.rs"
+
+[[test]]
+name = "worker"
+path = "tests/integration/worker.rs"
+
+[[test]]
+name = "render"
+path = "tests/integration/render/main.rs"

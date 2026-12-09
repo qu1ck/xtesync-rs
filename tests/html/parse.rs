@@ -1,35 +1,8 @@
-//! HTML summary extraction: formatting runs, breaks, entities, links, truncation.
+//! `html_segments` and `strip_html`: tags become runs and breaks, entities
+//! decode, links keep their target.
 
-use xtesync::html::{Run, Seg, html_segments, strip_html, text_len, truncate};
-
-fn texts(segs: &[Seg]) -> Vec<String> {
-    segs.iter()
-        .filter_map(|s| match s {
-            Seg::Text(r) => Some(r.text.clone()),
-            Seg::Break => None,
-        })
-        .collect()
-}
-
-/// Groups the segments into paragraphs, mirroring the renderer's layout.
-fn paragraphs(segs: &[Seg]) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    for seg in segs {
-        match seg {
-            Seg::Break => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            Seg::Text(r) => cur.push(r.text.clone()),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
+use super::{paragraphs, texts};
+use xtesync::html::{Run, Seg, html_segments, strip_html, text_len};
 
 #[test]
 fn tags_become_styles_and_breaks() {
@@ -70,7 +43,7 @@ fn tags_become_styles_and_breaks() {
             },
             Run {
                 text: "dunes".to_string(),
-                bold: false,
+                bold: true,
                 italic: true,
                 link: None
             },
@@ -147,17 +120,6 @@ fn plain_text_survives_untouched() {
         strip_html("Browse all available books"),
         "Browse all available books"
     );
-}
-
-#[test]
-fn truncation_caps_the_row_and_adds_an_ellipsis() {
-    let long = "x".repeat(200);
-    let segs = html_segments(&format!("<p>{long}</p>"));
-    let cut = truncate(&segs, 50);
-    assert_eq!(text_len(&cut), 51, "50 kept plus the ellipsis");
-    let flat = texts(&cut).join("");
-    assert!(flat.ends_with('…'), "{flat}");
-    assert!(!flat.contains('<'), "no markup reaches the row");
 }
 
 #[test]

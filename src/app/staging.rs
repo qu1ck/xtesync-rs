@@ -51,28 +51,16 @@ impl App {
                 let label = format!("{} ({} KiB)", f.name, f.size / 1024);
                 // A row is a full-width clickable strip painted with the pane's shared
                 // selection look, exactly like a device tree row.
-                let (rect, resp) = ui.allocate_exact_size(
-                    egui::Vec2::new(ui.available_width(), ui::ROW_HEIGHT),
-                    egui::Sense::click(),
-                );
-                ui::paint_row(ui, rect, &theme, ticked, resp.hovered());
-                let font = egui::FontId::proportional(13.0);
-                let base = ui.painter().text(
-                    // Inset by the shared padding on every side: the row band is
-                    // `ROW_HEIGHT` tall and the label sits centered in it, so the text
-                    // clears the selection frame whether the row is ticked or not.
-                    egui::pos2(rect.left() + f32::from(ui::ROW_PADDING), rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &label,
-                    font.clone(),
-                    // Unsupported names render in the muted colour; Convert drops
-                    // these files from its queue, so the row says so at a glance.
-                    if supported {
-                        theme.foreground()
-                    } else {
-                        theme.muted_foreground()
-                    },
-                );
+                let (rect, resp) =
+                    ui::row_strip(ui, ui.available_width(), ui::ROW_HEIGHT, &theme, ticked);
+                // Unsupported names render in the muted colour; Convert drops
+                // these files from its queue, so the row says so at a glance.
+                let color = if supported {
+                    theme.foreground()
+                } else {
+                    theme.muted_foreground()
+                };
+                let base = ui::row_label(ui, rect, &label, color);
                 if !supported {
                     // The warning rides straight after the label in the pane's
                     // secondary colour, and the row stays tickable for upload.
@@ -80,7 +68,7 @@ impl App {
                         egui::pos2(base.right(), rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         " — unsupported",
-                        font,
+                        egui::FontId::proportional(13.0),
                         theme.muted_foreground(),
                     );
                 }

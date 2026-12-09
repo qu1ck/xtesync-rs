@@ -461,3 +461,112 @@ fn the_sibling_window_widens_with_the_pane() {
         "the current page's neighbours stay"
     );
 }
+
+#[test]
+fn row_width_matches_what_armas_paints() {
+    // The books pane sizes the paging row from `row_width` before drawing it, so
+    // the go-to field beside it can take the rest of the pane. If the measurement
+    // drifts from armas' geometry the row overflows the pane. Paint each case for
+    // real and compare the allocated row width.
+    use armas::ext::ArmasContextExt;
+    use armas::{Pagination, Theme};
+
+    let ctx = egui::Context::default();
+    ctx.set_armas_theme(Theme::dark());
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            for &(page, total) in &[
+                (1, 7),
+                (4, 8),
+                (5, 50),
+                (14, 50),
+                (123, 180),
+                (150, 100),
+                (100, 101),
+                (999, 1000),
+            ] {
+                for s in 1..=4 {
+                    let measured = xtesync::app::paging::row_width(ui, page, total, s);
+                    let painted = Pagination::new(page, total)
+                        .sibling_count(s)
+                        .show(ui)
+                        .response
+                        .rect
+                        .width();
+                    assert!(
+                        (measured - painted).abs() < 0.05,
+                        "page {page} of {total} with {s} siblings: measured {measured:.2}, painted {painted:.2}"
+                    );
+                }
+            }
+        });
+    });
+}
+
+/// The go-to field's background rect: the only filled 36 px-tall rect in the
+/// paging row's band (armas' ghost page buttons paint nothing while idle, the
+/// outlined current page only strokes, and the search field and top bar sit on
+/// other rows).
+fn goto_field_rect(out: &egui::FullOutput, row_cy: f32) -> Option<egui::Rect> {
+    out.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Rect(r) = &clipped.shape
+            && r.fill.a() > 0
+            && (r.rect.height() - 36.0).abs() < 0.5
+            && (r.rect.center().y - row_cy).abs() < 2.0
+        {
+            return Some(r.rect);
+        }
+        None
+    })
+}
+
+#[test]
+fn the_paging_row_and_goto_field_fit_the_pane_with_three_digit_pages() {
+    let mut app = app();
+    app.apply_event(Ev::Feed {
+        title: "Sci-Fi".to_string(),
+        url: "http://opds.local/shelf/1?page=123&size=50".to_string(),
+        books: vec![book("Dune", "Frank Herbert")],
+        next: Some("http://opds.local/shelf/1?page=124&size=50".to_string()),
+        prev: None,
+        total: Some(9000),
+        per_page: Some(50),
+    });
+    assert_eq!(app.page, 123, "the page follows the feed URL");
+
+    // 1261-wide screen: the books pane leaves 680 px (1261 - 300 - 265 - 16).
+    // Three-digit pages paint the row 540 px wide with one sibling per side, but
+    // the flat 36 px-per-slot estimate used before measured it at 460 px, fitted
+    // two siblings (540 + 110 + 8 = 658 <= 680), and gave the field its full
+    // preferred width — the real two-sibling row is 657 px, so the field was
+    // pushed ~95 px past the pane. Measured, the window keeps one sibling per
+    // side and the field stays inside the pane.
+    let ctx = egui::Context::default();
+    let out = render_with_width(&ctx, &mut app, 2, 1261.0);
+
+    // The pane's content right edge: the central panel ends where the device
+    // pane begins, minus the central panel's 8 px right margin.
+    let pane_right = 1261.0 - 300.0 - 265.0 - 8.0;
+    let row_cy = text_rects_out(&out)
+        .into_iter()
+        .find(|(_, text, _)| text == "Previous")
+        .map(|(rect, _, _)| rect.center().y)
+        .expect("Previous painted");
+    let field = goto_field_rect(&out, row_cy).expect("the go-to field is painted");
+    assert!(
+        field.right() <= pane_right + 0.5,
+        "the go-to field is clipped by the pane edge: right {:.1} > {:.1}",
+        field.right(),
+        pane_right
+    );
+    // One sibling per side: 122…124 around page 123; 121 only fits the
+    // underestimated row.
+    assert!(
+        text_center(&out, "122").is_some(),
+        "the measured window shows page 122"
+    );
+    assert!(
+        text_center(&out, "121").is_none(),
+        "the measured window does not reach 121"
+    );
+}

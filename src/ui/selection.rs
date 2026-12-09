@@ -7,7 +7,7 @@
 
 use armas::Theme;
 use armas::color::lerp_color;
-use egui::{Color32, Rect, Stroke, StrokeKind, Ui};
+use egui::{Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2};
 
 /// The corner radius every pane's row is drawn with.
 pub const ROW_RADIUS: f32 = 6.0;
@@ -58,4 +58,33 @@ pub fn paint_row(ui: &Ui, rect: Rect, theme: &Theme, selected: bool, hovered: bo
         row_stroke(theme, selected),
         StrokeKind::Inside,
     );
+}
+
+/// Allocate a clickable row strip and paint it with the shared selection look
+/// (fill + frame). Returns the row rect and its egui response so the caller
+/// paints its own label (inset by `ROW_PADDING`) and handles the click.
+/// Panes pass `ROW_HEIGHT`; the device tree passes its own item height.
+pub fn row_strip(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    selected: bool,
+) -> (Rect, Response) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    paint_row(ui, rect, theme, selected, resp.hovered());
+    (rect, resp)
+}
+
+/// Paint a row label centred in `rect`, inset `ROW_PADDING` from the left edge, in
+/// the panes' 13 px proportional font. Returns the laid-out text rect so a caller
+/// can hang a suffix off it (the staging pane's "— unsupported").
+pub fn row_label(ui: &Ui, rect: Rect, text: &str, color: Color32) -> Rect {
+    ui.painter().text(
+        pos2(rect.left() + f32::from(ROW_PADDING), rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(13.0),
+        color,
+    )
 }
