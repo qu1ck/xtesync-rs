@@ -5,7 +5,7 @@ use armas::ext::ArmasContextExt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use xtesync::app::{App, worker};
+use xtesync::app::{App, armas_theme, install_fonts, worker};
 use xtesync::config::{Config, ServerConfig};
 use xtesync::device::DeviceClient;
 use xtesync::discovery::{DISCOVERY_PORT, Via, broadcast_targets, discover, resolve_device};
@@ -73,11 +73,9 @@ fn main() -> Result<()> {
         "xtesync",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_armas_theme(if app_cfg.dark_theme() {
-                armas::prelude::Theme::dark()
-            } else {
-                armas::prelude::Theme::light()
-            });
+            cc.egui_ctx
+                .set_armas_theme(armas_theme(app_cfg.dark_theme()));
+            install_fonts(&cc.egui_ctx);
             let mut app = App::new(tx_cmd, rx_ev, app_cfg);
             app.quit_after = quit_at;
             Ok(Box::new(app))

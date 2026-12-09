@@ -30,6 +30,62 @@ pub use crate::app::paging::{page_in_url, page_link};
 pub use crate::app::worker::{WorkerState, worker};
 pub use state::App;
 
+/// The armas theme for the app, with the button palette flattened to one grey.
+///
+/// Upstream, `Button`'s `Default` variant fills with `primary` — the inverse of
+/// the background, white on the dark theme and near-black on the light one — and
+/// `Secondary` fills with `secondary`, zinc-100, four grey levels off the light
+/// panel, so the app's buttons rendered either opposite the background or nearly
+/// merged into it. Both variants the app uses now paint the same grey: 60 on
+/// dark, 230 on light. Those are exactly the fills egui gives its own buttons
+/// (the inactive `weak_bg_fill` of `Visuals::dark()/light()`), so armas buttons
+/// and native egui buttons sit at the same shade, one step off the panel behind
+/// them. Nothing else in the app reads `primary`/`secondary` — rows blend
+/// `background`/`foreground`/`chart_1`, text fields use `background`/`muted` —
+/// so no other widget moves.
+pub fn armas_theme(dark: bool) -> armas::prelude::Theme {
+    let mut theme = if dark {
+        armas::prelude::Theme::dark()
+    } else {
+        armas::prelude::Theme::light()
+    };
+    let fill = if dark { [60, 60, 60] } else { [230, 230, 230] };
+    let on_fill = if dark { [250, 250, 250] } else { [24, 24, 27] };
+    theme.colors.primary = fill;
+    theme.colors.primary_foreground = on_fill;
+    theme.colors.secondary = fill;
+    theme.colors.secondary_foreground = on_fill;
+    theme
+}
+
+/// The embedded fallback font: DejaVu Sans, vendored under `assets/fonts` together
+/// with its license. egui's bundled families (Ubuntu-Light, Hack, the emoji faces)
+/// lack some glyphs the app paints — the settings pane's ▲▼ arrows come out as a
+/// tofu box without a face that has them.
+static DEJAVU_SANS: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
+
+/// Register [`DEJAVU_SANS`] as the last-resort fallback of both font families, so a
+/// glyph missing from egui's bundled fonts is taken from DejaVu instead of the
+/// replacement box. `add_font` only queues the insert; egui applies it at the start
+/// of the next pass, after the bundled definitions are in place.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    ctx.add_font(FontInsert::new(
+        "DejaVuSans",
+        egui::FontData::from_static(DEJAVU_SANS),
+        vec![
+            InsertFontFamily {
+                family: egui::FontFamily::Proportional,
+                priority: FontPriority::Lowest,
+            },
+            InsertFontFamily {
+                family: egui::FontFamily::Monospace,
+                priority: FontPriority::Lowest,
+            },
+        ],
+    ));
+}
+
 /// The Settings modal's tab: connection, paths and look on `General`, every
 /// conversion knob on `Conversion`. The tab is UI state, not config, so it resets to
 /// `General` when the modal opens.

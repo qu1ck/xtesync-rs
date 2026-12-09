@@ -7,6 +7,7 @@ use egui::{Context, SidePanel};
 
 use crate::app::{
     App, MAX_DEVICE_WIDTH, MIN_BOOKS_WIDTH, MIN_DEVICE_WIDTH, MIN_STAGING_WIDTH, SettingsTab,
+    armas_theme,
 };
 
 impl App {
@@ -15,7 +16,7 @@ impl App {
         // `set_armas_theme` only styles arms widgets; panel backgrounds come from egui
         // `Visuals`, so both are switched together.
         if self.cfg.dark_theme() {
-            ctx.set_armas_theme(Theme::dark());
+            ctx.set_armas_theme(armas_theme(true));
             let mut visuals = egui::Visuals::dark();
             // Text-field placeholders: egui paints a `TextEdit` hint at the theme's text
             // color multiplied by `weak_text_alpha`. At the dark default of 0.6 that
@@ -26,7 +27,7 @@ impl App {
             visuals.weak_text_alpha = 0.55;
             ctx.set_visuals(visuals);
         } else {
-            ctx.set_armas_theme(Theme::light());
+            ctx.set_armas_theme(armas_theme(false));
             ctx.set_visuals(egui::Visuals::light());
         }
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
