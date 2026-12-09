@@ -73,10 +73,12 @@ impl TransferKind {
 
 /// The side panels' ids, default widths, and the drag limits of their separators.
 /// The widths live in the config file (`gui.staging_width`, `gui.device_width`)
-/// and are written when the app exits. The book list (the central pane) keeps
-/// `MIN_BOOKS_WIDTH`: each side panel's drag limit is capped per frame so the two
-/// of them never squeeze it below that. The staging panel has no limit of its
-/// own beyond that; egui stops it at the width left over beside the device pane.
+/// and are written when the app exits. The separators move independently: a
+/// staging drag trades the book list's width against staging's, and a device drag
+/// trades staging's against the device pane's, so each side panel's drag limit is
+/// capped per frame at what the panel beside it can give up — the book list keeps
+/// `MIN_BOOKS_WIDTH` through a staging drag, staging keeps `MIN_STAGING_WIDTH`
+/// through a device drag.
 pub const DEFAULT_DEVICE_WIDTH: f32 = 300.0;
 pub const DEFAULT_STAGING_WIDTH: f32 = 265.0;
 pub const MIN_DEVICE_WIDTH: f32 = 200.0;
@@ -96,8 +98,14 @@ pub struct App {
     /// Live panel widths: what the separators are at now, read back from egui's
     /// panel state every frame, and written to the config file when the app exits.
     pub device_width: f32,
-    /// Live staging panel width, seeded from `gui.staging_width`.
+    /// Live staging panel width, seeded from `gui.staging_width`; through a device
+    /// drag it trades width with the device pane so the book list keeps its width.
     pub staging_width: f32,
+    /// The book list's laid-out width — the left separator's x — read back after
+    /// the staging panel is shown every frame. A device drag keeps it fixed:
+    /// staging takes whatever the device pane's laid-out left edge leaves beside
+    /// it.
+    pub books_edge: f32,
     /// The config as last written to the config file: the file loaded at startup,
     /// then the config after every exit write. `save_on_exit` writes the file only
     /// when the live config differs from it.
@@ -247,6 +255,7 @@ impl App {
                 .device_width
                 .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH),
             staging_width: cfg.gui.staging_width.max(MIN_STAGING_WIDTH),
+            books_edge: 0.0,
             saved_config: cfg.clone(),
             panels_seeded: false,
             cover_size_text: cfg.cover_size().to_string(),
@@ -707,17 +716,23 @@ impl App {
                     d.insert_persisted(id, egui::containers::panel::PanelState { rect });
                 });
             }
+            // The book list starts at what the two config widths leave beside it.
+            self.books_edge = ctx.available_rect().width() - self.device_width - self.staging_width;
         }
 
-        // The book list keeps `MIN_BOOKS_WIDTH`: cap each side panel's drag limit so
-        // the two together never take more than `avail - MIN_BOOKS_WIDTH`. The
-        // read-back widths are last frame's, and dragging one separator moves only
-        // that panel, so the other panel's width is stable through a drag. Each cap
-        // stays at its panel's own minimum when the window is too narrow for both.
+        // The two separators move independently: each drag resizes only the two
+        // panels beside it, so a staging drag trades the book list against staging
+        // (the book list keeps `MIN_BOOKS_WIDTH`) and a device drag trades staging
+        // against the device pane (staging keeps `MIN_STAGING_WIDTH`). The caps are
+        // what the panel beside each separator can give up, and they are measured
+        // against the laid-out geometry rather than the panel-state widths: egui
+        // stores a panel's inner rect, which is wider than the panel when its
+        // content forces a minimum, so a stored width can be more than the pane
+        // actually occupies. Each cap stays at its panel's own minimum when the
+        // window is too narrow for both.
         let avail = ctx.available_rect().width();
-        let max_staging = (avail - self.device_width - MIN_BOOKS_WIDTH).max(MIN_STAGING_WIDTH);
-        let max_device = (avail - self.staging_width - MIN_BOOKS_WIDTH)
-            .clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH);
+        let max_device =
+            (avail - self.books_edge - MIN_STAGING_WIDTH).clamp(MIN_DEVICE_WIDTH, MAX_DEVICE_WIDTH);
 
         SidePanel::right("device")
             .resizable(true)
@@ -728,13 +743,52 @@ impl App {
             .default_width(self.device_width.min(max_device))
             .show(ctx, |ui| self.render_device(ui));
         // `device` is shown first, so it stays the outermost right panel and staging
-        // lands between the central book list and the device panel.
+        // lands between the central book list and the device panel. The device
+        // pane's laid-out left edge — everything right of it is the pane — is what
+        // the book list gives up to, and `books_edge` is where the book list's
+        // right edge stood last frame.
+        let edge = ctx.available_rect().max.x;
+        // A device drag moves egui's device panel from the pointer but leaves
+        // staging's state alone, which would carry the whole left block along and
+        // drag the left separator too. Keep the book list's width instead: while
+        // egui drags the device separator — and on the frame the drag stops, when
+        // the pane can snap back to its content's minimum — lay staging out at
+        // whatever the device pane's left edge leaves beside `books_edge`, before
+        // staging is shown this frame. Each separator then moves on its own.
+        if ctx
+            .read_response(egui::Id::from("device").with("__resize"))
+            .is_some_and(|r| r.dragged() || r.drag_stopped())
+        {
+            let staging_id = egui::Id::from("staging");
+            self.staging_width = (edge - self.books_edge).max(MIN_STAGING_WIDTH);
+            ctx.data_mut(|d| {
+                if let Some(mut panel) =
+                    d.get_persisted::<egui::containers::panel::PanelState>(staging_id)
+                {
+                    // Only the width is read back; egui recomputes the stored
+                    // position from the panel's side every frame.
+                    panel.rect = egui::Rect::from_min_size(
+                        panel.rect.min,
+                        egui::Vec2::new(self.staging_width, panel.rect.height()),
+                    );
+                    d.insert_persisted(staging_id, panel);
+                }
+            });
+        }
+        // Staging's cap is measured against the device pane's laid-out left edge
+        // this frame: a device drag moves the device panel before staging is laid
+        // out, and clamping the compensated width against last frame's edge would
+        // drag the left separator after all.
+        let max_staging = (edge - MIN_BOOKS_WIDTH).max(MIN_STAGING_WIDTH);
         SidePanel::right("staging")
             .resizable(true)
             .min_width(MIN_STAGING_WIDTH)
             .max_width(max_staging)
             .default_width(self.staging_width.min(max_staging))
             .show(ctx, |ui| self.render_staging(ui));
+        // The book list's laid-out width — where the left separator ended this
+        // frame — is what a device drag keeps fixed.
+        self.books_edge = ctx.available_rect().max.x;
 
         // The widths the separators are at now, read back from egui's panel state,
         // are what the config gets on exit.

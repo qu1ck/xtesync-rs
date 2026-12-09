@@ -68,23 +68,26 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
 
     // The device pane's separator is its left edge at 1150 - 300 = 850, so pressing
     // at 852 and dragging 62px left puts the pointer at 790: 1150 - 790 = 360. The
-    // book panel absorbs the change, so staging keeps its width.
+    // separators move independently: the staging panel absorbs the device pane's
+    // 60px of growth, and the book list keeps its width — 461 before and after.
     drag_separator(&ctx, &mut app, 852.0, -62.0);
     assert_eq!(
         app.device_width, 360.0,
         "the device pane did not follow the drag"
     );
     assert_eq!(
-        app.staging_width, 389.0,
-        "the device drag changed the staging panel's width"
+        app.staging_width, 329.0,
+        "the staging panel did not absorb the device drag"
     );
 
     // The book list's floor binds: staging's drag limit is capped at
     // 1150 - device - 250, so with the device pane at 360 staging stops at 540 even
-    // though the pointer asks for 788. It spans 401..790 (device 360), so its
-    // separator is its left edge at x = 401; pressing at 402 and dragging 400px left
-    // puts the pointer at 2. Dragging one panel's separator moves only that panel.
-    drag_separator(&ctx, &mut app, 402.0, -400.0);
+    // though the pointer asks for 728. It spans 461..790 (device 360, staging 329),
+    // so its separator is its left edge at x = 461; pressing at 462 and dragging
+    // 400px left puts the pointer at 62. Dragging one panel's separator moves only
+    // that panel: the device pane keeps its width, and the book list gives up the
+    // width staging takes (461 -> 250).
+    drag_separator(&ctx, &mut app, 462.0, -400.0);
     assert_eq!(
         app.staging_width, 540.0,
         "the staging panel did not stop at the book list's floor"
@@ -111,6 +114,21 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
         "the staging shrink moved the device pane's edge"
     );
 
+    // The device separator moves on its own in the other direction too: its left
+    // edge is at 1150 - 360 = 790, so pressing at 792 and dragging 60px right
+    // puts the pointer at 852. The device pane shrinks to 1150 - 852 = 298, the
+    // staging panel absorbs the 62px it gave up (264.5 -> 326.5), and the book
+    // list keeps its 525.5.
+    drag_separator(&ctx, &mut app, 792.0, 60.0);
+    assert_eq!(
+        app.device_width, 298.0,
+        "the device pane did not follow the shrink drag"
+    );
+    assert_eq!(
+        app.staging_width, 326.5,
+        "the staging panel did not absorb the device pane's shrink"
+    );
+
     // The config file is written nowhere while the app runs: startup, drags, and
     // releases left it absent.
     assert!(
@@ -121,13 +139,13 @@ fn dragging_the_separators_resizes_and_persists_the_panels() {
     // The exit hook, `App::save`, is the app's only write.
     app.save_on_exit();
     let saved = Config::load().expect("config file written at exit");
-    assert!(
-        (250.0..=300.0).contains(&saved.gui.staging_width),
+    assert_eq!(
+        saved.gui.staging_width, 326.5,
         "the staging width the app exits with is wrong: {}",
         saved.gui.staging_width
     );
     assert_eq!(
-        saved.gui.device_width, 360.0,
+        saved.gui.device_width, 298.0,
         "the widths the app exits with are written to the config file"
     );
 
