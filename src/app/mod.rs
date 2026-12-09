@@ -58,16 +58,16 @@ pub fn armas_theme(dark: bool) -> armas::prelude::Theme {
     theme
 }
 
-/// The embedded fallback font: DejaVu Sans, vendored under `assets/fonts` together
-/// with its license. egui's bundled families (Ubuntu-Light, Hack, the emoji faces)
-/// lack some glyphs the app paints — the settings pane's ▲▼ arrows come out as a
-/// tofu box without a face that has them.
+/// The app's font: DejaVu Sans, vendored under `assets/fonts` together with its
+/// license. Registered as the first face of both font families by
+/// [`install_fonts`]; egui's bundled Ubuntu-Light and Hack stay behind it as
+/// fallbacks for the glyphs DejaVu lacks, e.g. emoji.
 static DEJAVU_SANS: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 
-/// Register [`DEJAVU_SANS`] as the last-resort fallback of both font families, so a
-/// glyph missing from egui's bundled fonts is taken from DejaVu instead of the
-/// replacement box. `add_font` only queues the insert; egui applies it at the start
-/// of the next pass, after the bundled definitions are in place.
+/// Register [`DEJAVU_SANS`] as the first face of both font families, so every
+/// glyph the app paints resolves from it; the bundled faces remain as fallbacks.
+/// `add_font` only queues the insert; egui applies it at the start of the next
+/// pass, ahead of the bundled definitions.
 pub fn install_fonts(ctx: &egui::Context) {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
     ctx.add_font(FontInsert::new(
@@ -76,11 +76,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         vec![
             InsertFontFamily {
                 family: egui::FontFamily::Proportional,
-                priority: FontPriority::Lowest,
+                priority: FontPriority::Highest,
             },
             InsertFontFamily {
                 family: egui::FontFamily::Monospace,
-                priority: FontPriority::Lowest,
+                priority: FontPriority::Highest,
             },
         ],
     ));
