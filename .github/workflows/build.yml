@@ -31,12 +31,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             platform: linux-aarch64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            platform: macos-x86_64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            platform: macos-aarch64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             platform: windows-x86_64
@@ -47,10 +41,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          # both mac legs run on arm64 hosts; the x86_64 target is
-          # cross-compiled from there (no-op on legs where it is the host)
-          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -80,26 +70,52 @@ jobs:
           Compress-Archive -Path "target/${{ matrix.target }}/release/xtesync.exe", "target/${{ matrix.target }}/release/xteconvert.exe" -DestinationPath $archive
           "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Set up self-signed code-signing identity
-        if: startsWith(matrix.os, 'macos')
-        run: |
-          openssl req -newkey rsa:2048 -nodes -keyout sign.key -x509 -days 3650 -subj "/CN=xtesync" -out sign.crt
-          openssl pkcs12 -export -out sign.p12 -inkey sign.key -in sign.crt -passout pass:
-          security create-keychain -p "" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "" build.keychain
-          security import sign.p12 -k build.keychain -T /usr/bin/codesign -P ""
-          security set-key-partition-list -S apple-tool:,apple: -s -k "" build.keychain
-          identity=$(security find-identity -v build.keychain | grep -o '"[^"]*"' | head -n1 | tr -d '"')
-          echo "IDENTITY=$identity" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xtesync-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 14
 
-      - name: Bundle, sign and zip (macOS)
-        if: startsWith(matrix.os, 'macos')
+  # One macOS job instead of two: the macOS arm64 runner pool is
+  # capacity-constrained (GitHub annotates queued macos arm64 jobs), so both
+  # architectures are cross-built on a single macos-latest runner and merged
+  # into one universal bundle.
+  build-macos:
+    name: build macos-universal
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Extract version
+        shell: bash
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin --bin xtesync --bin xteconvert
+          cargo build --release --locked --target aarch64-apple-darwin --bin xtesync --bin xteconvert
+
+      - name: Bundle, sign and zip
         run: |
           app="dist/Xtesync.app"
           mkdir -p "$app/Contents/MacOS"
-          cp "target/${{ matrix.target }}/release/xtesync" "$app/Contents/MacOS/xtesync"
-          cp "target/${{ matrix.target }}/release/xteconvert" dist/xteconvert
+          lipo -create \
+            "target/x86_64-apple-darwin/release/xtesync" \
+            "target/aarch64-apple-darwin/release/xtesync" \
+            -output "$app/Contents/MacOS/xtesync"
+          lipo -create \
+            "target/x86_64-apple-darwin/release/xteconvert" \
+            "target/aarch64-apple-darwin/release/xteconvert" \
+            -output dist/xteconvert
+          lipo -archs "$app/Contents/MacOS/xtesync"
           cat > "$app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -129,23 +145,25 @@ jobs:
           </plist>
           EOF
           printf 'APPL????' > "$app/Contents/PkgInfo"
-          codesign --force --sign "$IDENTITY" --keychain build.keychain "$app"
+          # Ad-hoc signature: the bundle is signed (mandatory on arm64) without
+          # a developer account. First launch needs right-click > Open.
+          codesign --force --sign - "$app"
           codesign --verify --strict --verbose=1 "$app"
-          codesign --force --sign "$IDENTITY" --keychain build.keychain dist/xteconvert
-          archive="xtesync-${VERSION}-${{ matrix.platform }}.zip"
+          codesign --force --sign - dist/xteconvert
+          archive="xtesync-${VERSION}-macos-universal.zip"
           (cd dist && zip -qry "../$archive" Xtesync.app xteconvert)
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: xtesync-${{ matrix.platform }}
+          name: xtesync-macos-universal
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
           retention-days: 14
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
