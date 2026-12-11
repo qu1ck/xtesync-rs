@@ -6,7 +6,7 @@ dither, quantize, contrast) that converts EPUB/FB2 books into device-friendly
 EPUBs. Ships an `xteconvert` headless CLI that runs the same pipeline.
 
 Book optimization pipeline is ported to rust from
-[epubkit](https://github.com/b1rdmania/epubkit).
+[epubkit](https://github.com/b1rdmania/epubkit) (MIT).
 
 ### Usage
 
@@ -43,6 +43,13 @@ every pipeline step defaults to on; --no-<flag> turns it off:
 
 output naming: <input stem>.opt.epub
 ```
+
+# Image optimization examples
+
+These are done with default settings. In specific cases disabling contrast boost
+may be beneficial but most of the time it helps.
+
+![img](https://i.imgur.com/yzNK9Gk.jpeg)
 
 ## License
 
